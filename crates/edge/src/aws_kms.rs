@@ -18,7 +18,7 @@ pub struct KmsError;
 /// AWS KMS JSON client. The secret access key and session token are
 /// zeroized on drop and never printed by `Debug`.
 pub struct AwsKms {
-    http: reqwest::Client,
+    http: Option<reqwest::Client>,
     endpoint: String,
     region: String,
     access_key: String,
@@ -48,12 +48,8 @@ impl AwsKms {
         access_key: impl Into<String>,
         secret_key: impl Into<String>,
     ) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            http,
+            http: crate::net::http_client(),
             endpoint: endpoint.into().trim_end_matches('/').to_owned(),
             region: region.into(),
             access_key: access_key.into(),
@@ -74,10 +70,13 @@ impl AwsKms {
         target: &str,
         body: serde_json::Value,
     ) -> Result<serde_json::Value, CryptoError> {
-        let payload = serde_json::to_vec(&body).map_err(|_| CryptoError::CorruptStore)?;
         let url = self.endpoint.as_str();
+        if !crate::net::is_secure_url(url) {
+            return Err(CryptoError::RootKeyUnavailable);
+        }
+        let payload = serde_json::to_vec(&body).map_err(|_| CryptoError::CorruptStore)?;
         let token = self.session_token.as_ref().map(|token| token.as_str());
-        let http = self.http.clone();
+        let http = self.http.clone().ok_or(CryptoError::Io)?;
         std::thread::scope(|scope| {
             scope
                 .spawn(move || {
@@ -556,6 +555,27 @@ mod tests {
         assert!(shown.contains("AKID"));
         assert!(!shown.contains("very-secret"));
         assert!(!shown.contains("session-secret"));
+    }
+
+    #[test]
+    fn remote_plain_http_kms_endpoints_are_rejected() {
+        let context = KekContext {
+            workspace_id: Uuid::from_u128(1),
+            kek_id: Uuid::from_u128(2),
+            kek_version: 1,
+        };
+        for endpoint in [
+            "http://kms.example",
+            "http://10.0.0.5",
+            "http://[2001:db8::1]",
+        ] {
+            let kms = AwsKms::new(endpoint, "us-east-1", "AKID", "secret")
+                .with_session_token("session-token");
+            assert!(matches!(
+                kms.encrypt("key", b"plaintext", &context),
+                Err(CryptoError::RootKeyUnavailable)
+            ));
+        }
     }
 
     /// AWS SigV4 test suite, `get-vanilla`.
