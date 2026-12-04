@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::aead::{open, seal};
 use crate::random::random_array;
@@ -125,7 +125,7 @@ enum KeyLife {
 }
 
 struct TenantRoot {
-    key: Zeroizing<[u8; 32]>,
+    key: Option<Zeroizing<[u8; 32]>>,
     life: KeyLife,
 }
 
@@ -147,7 +147,7 @@ impl RootKeyProvider for MemoryRootKeys {
     fn create_tenant_root(&self, workspace_id: Uuid) -> Result<String, CryptoError> {
         let key_ref = format!("memory:{workspace_id}");
         let root = TenantRoot {
-            key: Zeroizing::new(random_array()?),
+            key: Some(Zeroizing::new(random_array()?)),
             life: KeyLife::Active,
         };
         self.keys
@@ -216,8 +216,12 @@ impl RootKeyProvider for MemoryRootKeys {
             .get_mut(key_ref)
             .ok_or(CryptoError::RootKeyUnavailable)?;
         match root.life {
-            KeyLife::Destroyed => Ok(true),
+            KeyLife::Destroyed => {
+                root.key = None;
+                Ok(true)
+            }
             KeyLife::Pending { not_before_unix } if now_unix >= not_before_unix => {
+                root.key = None;
                 root.life = KeyLife::Destroyed;
                 Ok(true)
             }
@@ -245,6 +249,19 @@ impl DevFileRootKeys {
         }
         if !path.exists() {
             write_file(&path, &FileStore::default())?;
+        } else {
+            // Upgrade old tombstones that marked a key destroyed but retained
+            // its bytes. Shredded workspaces are not polled again.
+            let mut store = read_file(&path)?;
+            let mut changed = false;
+            for key in store.keys.values_mut() {
+                if key.state == "destroyed" {
+                    changed |= clear_file_root(key);
+                }
+            }
+            if changed {
+                write_file(&path, &store)?;
+            }
         }
         Ok(Self {
             path,
@@ -262,7 +279,7 @@ impl RootKeyProvider for DevFileRootKeys {
         store.keys.insert(
             key_ref.clone(),
             FileKey {
-                root_hex: hex_encode(&key),
+                root_hex: Some(hex_encode(&key)),
                 state: "active".to_owned(),
                 not_before_unix: None,
             },
@@ -353,6 +370,9 @@ impl RootKeyProvider for DevFileRootKeys {
             _ => return Err(CryptoError::CorruptStore),
         };
         if due {
+            // Keep a tombstone for idempotent polling, but remove the only
+            // persisted copy of the root before reporting destruction.
+            clear_file_root(key);
             key.state = "destroyed".to_owned();
             write_file(&self.path, &store)?;
         }
@@ -473,8 +493,14 @@ impl<P: RootKeyProvider> RootKeyProvider for CountingProvider<P> {
 fn usable_root(root: Option<&TenantRoot>, now: u64) -> Result<&[u8; 32], CryptoError> {
     let root = root.ok_or(CryptoError::RootKeyUnavailable)?;
     match root.life {
-        KeyLife::Active => Ok(&root.key),
-        KeyLife::Pending { not_before_unix } if now < not_before_unix => Ok(&root.key),
+        KeyLife::Active => root
+            .key
+            .as_deref()
+            .ok_or(CryptoError::RootKeyUnavailable),
+        KeyLife::Pending { not_before_unix } if now < not_before_unix => root
+            .key
+            .as_deref()
+            .ok_or(CryptoError::RootKeyUnavailable),
         KeyLife::Pending { .. } | KeyLife::Destroyed => Err(CryptoError::RootKeyUnavailable),
     }
 }
@@ -547,9 +573,18 @@ impl Default for FileStore {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct FileKey {
-    root_hex: String,
+    #[serde(default)]
+    root_hex: Option<String>,
     state: String,
     not_before_unix: Option<u64>,
+}
+
+fn clear_file_root(key: &mut FileKey) -> bool {
+    let Some(mut root_hex) = key.root_hex.take() else {
+        return false;
+    };
+    root_hex.zeroize();
+    true
 }
 
 fn file_root(store: &FileStore, key_ref: &str, now: u64) -> Result<[u8; 32], CryptoError> {
@@ -567,18 +602,24 @@ fn file_root(store: &FileStore, key_ref: &str, now: u64) -> Result<[u8; 32], Cry
         }
         _ => return Err(CryptoError::RootKeyUnavailable),
     }
-    let bytes = hex_decode(&key.root_hex).map_err(|_| CryptoError::CorruptStore)?;
+    let root_hex = key
+        .root_hex
+        .as_deref()
+        .ok_or(CryptoError::CorruptStore)?;
+    let bytes = hex_decode(root_hex).map_err(|_| CryptoError::CorruptStore)?;
     let array: [u8; 32] = bytes.try_into().map_err(|_| CryptoError::CorruptStore)?;
     Ok(array)
 }
 
 fn read_file(path: &Path) -> Result<FileStore, CryptoError> {
-    let bytes = fs::read(path).map_err(|_| CryptoError::Io)?;
-    serde_json::from_slice(&bytes).map_err(|_| CryptoError::CorruptStore)
+    let bytes = Zeroizing::new(fs::read(path).map_err(|_| CryptoError::Io)?);
+    serde_json::from_slice(bytes.as_slice()).map_err(|_| CryptoError::CorruptStore)
 }
 
 fn write_file(path: &Path, store: &FileStore) -> Result<(), CryptoError> {
-    let bytes = serde_json::to_vec_pretty(store).map_err(|_| CryptoError::CorruptStore)?;
+    let bytes = Zeroizing::new(
+        serde_json::to_vec_pretty(store).map_err(|_| CryptoError::CorruptStore)?,
+    );
     let tmp = path.with_extension("tmp");
     {
         let mut options = OpenOptions::new();
@@ -704,6 +745,54 @@ mod tests {
         let blob = kms.encrypt(&key_ref, &[7u8; 32], &context).unwrap();
         let opened = kms.decrypt(&key_ref, &blob, &context).unwrap();
         assert_eq!(opened.as_slice(), &[7u8; 32]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dev_file_destruction_removes_root_bytes() {
+        let dir = std::env::temp_dir().join(format!("credentials-dev-shred-{}", Uuid::now_v7()));
+        let path = dir.join("keys.json");
+        let kms = DevFileRootKeys::open(&path, policy_ok()).unwrap();
+        let workspace = Uuid::now_v7();
+        let key_ref = kms.create_tenant_root(workspace).unwrap();
+
+        kms.schedule_destruction(&key_ref, 0).unwrap();
+        assert!(kms.destroy_if_due(&key_ref, 0).unwrap());
+
+        let stored = read_file(&path).unwrap();
+        let tombstone = stored.keys.get(&key_ref).unwrap();
+        assert_eq!(tombstone.state, "destroyed");
+        assert!(tombstone.root_hex.is_none());
+        assert_eq!(
+            kms.root_key_state(&key_ref).unwrap(),
+            RootKeyState::Destroyed
+        );
+        assert!(kms.cancel_destruction(&key_ref).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dev_file_open_scrubs_legacy_destroyed_root_bytes() {
+        let dir =
+            std::env::temp_dir().join(format!("credentials-dev-upgrade-{}", Uuid::now_v7()));
+        let path = dir.join("keys.json");
+        let kms = DevFileRootKeys::open(&path, policy_ok()).unwrap();
+        let key_ref = kms.create_tenant_root(Uuid::now_v7()).unwrap();
+        drop(kms);
+
+        let mut legacy = read_file(&path).unwrap();
+        legacy.keys.get_mut(&key_ref).unwrap().state = "destroyed".into();
+        assert!(legacy.keys.get(&key_ref).unwrap().root_hex.is_some());
+        write_file(&path, &legacy).unwrap();
+        drop(legacy);
+
+        let reopened = DevFileRootKeys::open(&path, policy_ok()).unwrap();
+        let upgraded = read_file(&path).unwrap();
+        assert!(upgraded.keys.get(&key_ref).unwrap().root_hex.is_none());
+        assert_eq!(
+            reopened.root_key_state(&key_ref).unwrap(),
+            RootKeyState::Destroyed
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }
