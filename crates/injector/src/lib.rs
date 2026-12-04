@@ -13,6 +13,7 @@ mod dotenv;
 mod error;
 mod grant;
 mod json;
+mod replay;
 #[cfg(test)]
 mod tests;
 
@@ -29,3 +30,4 @@ pub use grant::{
     grant_from_inject_response, verify_grant, GrantDelivery, HttpMethod, ProxyPolicy,
     VerifiedGrant, GRANT_SIGNING_PREFIX, MAX_CLOCK_SKEW_SECS, MAX_GRANT_LIFETIME_SECS,
 };
+pub use replay::ReplayCache;
