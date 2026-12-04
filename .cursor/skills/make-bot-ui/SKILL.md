@@ -83,11 +83,9 @@ If `tailscale status` shows an online node, skip install. Read the hostname from
 
 Use HTTP. Do not add HTTPS unless the user asks.
 
-If Tailscale is not installed, install it:
+If Tailscale is not installed, do not download or execute an installer. Do not execute a package-repository setup command. Tell the user to install Tailscale outside this workflow. Tell the user to use a platform package whose publisher signature is verified by the operating system or package manager. Then stop and wait.
 
-```
-curl -fsSL https://tailscale.com/install.sh | sudo sh
-```
+Resume only after the user confirms the installation. Run `command -v tailscale` to confirm that the CLI is installed.
 
 Then start the node with a short hostname:
 
