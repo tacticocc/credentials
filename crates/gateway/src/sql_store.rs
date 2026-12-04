@@ -1088,6 +1088,28 @@ impl Store for SqlStore {
         )
     }
 
+    async fn audit_window_from(
+        &self,
+        workspace_id: Uuid,
+        anchored_seq: u64,
+    ) -> Result<Vec<AuditRecord>, ApiError> {
+        on_pool!(
+            self,
+            &format!(
+                "{AUDIT_COLS} WHERE workspace_id = ? AND seq >= ? ORDER BY seq"
+            ),
+            |db, q| {
+                let rows = sqlx::query(q)
+                    .bind(workspace_id)
+                    .bind(i64_from(anchored_seq)?)
+                    .fetch_all(db)
+                    .await
+                    .map_err(map_db)?;
+                rows.iter().map(|row| audit_from!(row)).collect()
+            }
+        )
+    }
+
     async fn insert_checkpoint(&self, row: CheckpointRow) -> Result<(), ApiError> {
         on_pool!(
             self,
