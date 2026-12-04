@@ -25,6 +25,13 @@ async fn classical_client_is_rejected_when_hybrid_is_required() {
     assert!(err.is_err());
 }
 
+#[tokio::test]
+async fn classical_client_uses_tls_when_hybrid_is_optional() {
+    let (addr, root) = listen(false).await;
+    let tls = handshake_result(addr, &root, false).await;
+    assert!(tls.is_ok());
+}
+
 async fn listen(require_hybrid: bool) -> (std::net::SocketAddr, CertificateDer<'static>) {
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert = CertificateDer::from(certified.cert.der().to_vec());
