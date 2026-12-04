@@ -269,13 +269,7 @@ fn proxy_policy(auth: &Value) -> Result<ProxyPolicy, InjectorError> {
     if !is_sha256_hex(body_sha256) {
         return Err(InjectorError::Policy);
     }
-    let content_type = match auth.get("content_type") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(text)) if !text.is_empty() && safe_header_text(text) => {
-            Some(text.clone())
-        }
-        Some(_) => return Err(InjectorError::Policy),
-    };
+    let content_type = content_type(auth)?;
     Ok(ProxyPolicy {
         method,
         url,
@@ -290,7 +284,7 @@ fn proxy_policy(auth: &Value) -> Result<ProxyPolicy, InjectorError> {
 /// Parse a proxy URL: `https`, no userinfo, no explicit port, host equal to
 /// `host` ignoring ASCII case. The raw authority is checked too, because the
 /// URL parser drops a written `:443`.
-fn proxy_url(raw: &str, host: &str) -> Result<Url, InjectorError> {
+pub(crate) fn proxy_url(raw: &str, host: &str) -> Result<Url, InjectorError> {
     let scheme_ok = raw
         .get(..8)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
@@ -324,7 +318,17 @@ fn proxy_url(raw: &str, host: &str) -> Result<Url, InjectorError> {
     }
 }
 
-fn header_name(auth: &Value) -> Result<String, InjectorError> {
+pub(crate) fn content_type(auth: &Value) -> Result<Option<String>, InjectorError> {
+    match auth.get("content_type") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if !text.is_empty() && safe_header_text(text) => {
+            Ok(Some(text.clone()))
+        }
+        Some(_) => Err(InjectorError::Policy),
+    }
+}
+
+pub(crate) fn header_name(auth: &Value) -> Result<String, InjectorError> {
     let name = str_field(auth, "header_name")?;
     let token = !name.is_empty()
         && name.len() <= MAX_HEADER_NAME_LEN
@@ -341,7 +345,7 @@ fn header_name(auth: &Value) -> Result<String, InjectorError> {
     Ok(name.to_owned())
 }
 
-fn header_format(auth: &Value) -> Result<String, InjectorError> {
+pub(crate) fn header_format(auth: &Value) -> Result<String, InjectorError> {
     let format = str_field(auth, "header_format")?;
     if format.matches("{value}").count() != 1 || !safe_header_text(format) {
         return Err(InjectorError::HeaderValue);
@@ -349,7 +353,7 @@ fn header_format(auth: &Value) -> Result<String, InjectorError> {
     Ok(format.to_owned())
 }
 
-fn env_name(auth: &Value) -> Result<String, InjectorError> {
+pub(crate) fn env_name(auth: &Value) -> Result<String, InjectorError> {
     let name = str_field(auth, "env_name")?;
     if !valid_env_name(name) {
         return Err(InjectorError::Policy);

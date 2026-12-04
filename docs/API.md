@@ -30,7 +30,26 @@ For a `wrap_mode = e2e` row, `POST /v1/inject` returns the ciphertext fields and
 
 The grant states the workspace, the secret, the version, the workspace key, the agent, the secret name, and the delivery mode. It states `iat` and `exp`. The lifetime is 60 seconds. It holds the SHA-256 of the ciphertext. A proxy grant also holds the method, the URL, the host, the body hash, the content type, the header name, and the header format.
 
-`credentials-injector deliver` verifies the signature before it reads the grant. It rejects an unsigned grant. For `proxy` it sends the request itself and writes only the upstream response. It applies the same method list, size limit, timeouts, and secret-in-response check as the gateway. For `header` and `env` it writes `{ "header_name", "value" }` or `{ "env_name", "value" }` to a new file. Those two modes hand the plaintext to the caller.
+`credentials-injector deliver` verifies the signature and then requires `--intent` to match before it opens ciphertext. The intent is customer-managed configuration; do not copy or derive it from the grant or another control-plane response. It pins `workspace_id`, the customer-generated `secret_id`, `secret_name`, the delivery mode, and every field that controls plaintext egress. A proxy intent has this shape:
+
+```json
+{
+  "v": 1,
+  "workspace_id": "01900000-0000-7000-8000-000000000001",
+  "secret_id": "01900000-0000-7000-8000-000000000002",
+  "secret_name": "prod/openai/api_key",
+  "delivery": "proxy",
+  "method": "POST",
+  "url": "https://api.openai.com/v1/chat/completions",
+  "content_type": "application/json",
+  "header_name": "Authorization",
+  "header_format": "Bearer {value}"
+}
+```
+
+For `header`, replace the proxy fields with `header_name` and `header_format`. For `env`, use only `env_name`. The JSON schema is strict, including `content_type: null` when a proxy request has no content type. The request body remains dynamic: the caller supplies `--body`, and the injector checks its SHA-256 against the signed grant before decryption.
+
+The injector rejects an unsigned grant or any grant outside the customer intent. For `proxy` it sends the request itself and writes only the upstream response. It applies the same method list, size limit, timeouts, and secret-in-response check as the gateway. For `header` and `env` it writes `{ "header_name", "value" }` or `{ "env_name", "value" }` to a new file. Those two modes hand the plaintext to the caller.
 
 ## Routes
 
