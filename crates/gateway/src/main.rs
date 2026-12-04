@@ -10,9 +10,9 @@
 //! no dev audit anchor. That process cannot unwrap secrets.
 //!
 //! Production also requires `CREDENTIALS_PUBLIC_URL` (the https origin DPoP
-//! proofs are bound to) and a Postgres URL that enforces TLS unless
-//! `CREDENTIALS_ALLOW_PLAINTEXT_DB=1`. A non-loopback listener needs an
-//! operator token of at least 16 characters.
+//! proofs are bound to) and authenticated Postgres TLS unless an explicit
+//! private-network database override is set. A non-loopback listener needs
+//! an operator token of at least 16 characters.
 //!
 //! Workspace creation on this listener is unauthenticated so a local process
 //! can bootstrap. Do not expose the port beyond loopback.
@@ -378,15 +378,25 @@ async fn build_production(policy: DevPolicy) -> Gateway {
         std::process::exit(1);
     };
     if is_postgres_url(&database_url)
-        && !SqlStore::postgres_url_enforces_tls(&database_url)
-        && std::env::var("CREDENTIALS_ALLOW_PLAINTEXT_DB").as_deref() != Ok("1")
+        && !SqlStore::postgres_url_authenticates_peer(&database_url)
     {
-        eprintln!(
-            "CREDENTIALS_DATABASE_URL does not enforce TLS (set sslmode=require, verify-ca or \
-             verify-full). Ciphertext, audit rows and tokens would cross the network in clear. \
-             Set CREDENTIALS_ALLOW_PLAINTEXT_DB=1 only for a database on a private host network"
-        );
-        std::process::exit(1);
+        if SqlStore::postgres_url_enforces_tls(&database_url) {
+            if std::env::var("CREDENTIALS_ALLOW_UNVERIFIED_DB").as_deref() != Ok("1") {
+                eprintln!(
+                    "CREDENTIALS_DATABASE_URL does not authenticate the configured database host \
+                     (sslmode=require and verify-ca are insufficient; set sslmode=verify-full). \
+                     Set CREDENTIALS_ALLOW_UNVERIFIED_DB=1 only for a database on a private host network"
+                );
+                std::process::exit(1);
+            }
+        } else if std::env::var("CREDENTIALS_ALLOW_PLAINTEXT_DB").as_deref() != Ok("1") {
+            eprintln!(
+                "CREDENTIALS_DATABASE_URL does not enforce TLS (set sslmode=verify-full). \
+                 Ciphertext, audit rows and tokens would cross the network in clear. Set \
+                 CREDENTIALS_ALLOW_PLAINTEXT_DB=1 only for a database on a private host network"
+            );
+            std::process::exit(1);
+        }
     }
     let signer = match DevSigner::load_production(std::path::Path::new(&signer_path), policy) {
         Ok(signer) => signer,

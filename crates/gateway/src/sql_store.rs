@@ -6,8 +6,8 @@
 //!
 //! Postgres links rustls with the aws-lc-rs provider. The URL is passed to
 //! sqlx unchanged: an explicit `sslmode` is honoured and a missing one takes
-//! the sqlx default (`prefer`). [`SqlStore::postgres_url_enforces_tls`] tells
-//! production startup whether the URL refuses a plaintext connection.
+//! the sqlx default (`prefer`). Production startup uses the helpers on
+//! [`SqlStore`] to distinguish authenticated TLS from weaker transports.
 
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -201,6 +201,21 @@ fn is_postgres(url: &str) -> bool {
 
 /// The `sslmode` values that refuse a plaintext connection.
 const TLS_SSLMODES: &[&str] = &["require", "verify-ca", "verify-full"];
+/// The only `sslmode` that verifies both the certificate chain and hostname.
+const AUTHENTICATED_TLS_SSLMODE: &str = "verify-full";
+
+fn postgres_ssl_modes(url: &str) -> Option<Vec<String>> {
+    if !is_postgres(url) {
+        return None;
+    }
+    let parsed = url::Url::parse(url).ok()?;
+    let modes: Vec<String> = parsed
+        .query_pairs()
+        .filter(|(key, _)| key == "sslmode")
+        .map(|(_, value)| value.into_owned())
+        .collect();
+    (!modes.is_empty()).then_some(modes)
+}
 
 fn map_db(err: sqlx::Error) -> ApiError {
     if let Some(db) = err.as_database_error() {
@@ -299,23 +314,23 @@ impl SqlStore {
 
     /// True when a Postgres URL sets `sslmode` to `require`, `verify-ca` or
     /// `verify-full`. A missing `sslmode`, a weaker one, or a repeated key
-    /// with any weaker value is false. Production refuses such a URL.
+    /// with any weaker value is false.
     pub fn postgres_url_enforces_tls(url: &str) -> bool {
-        if !is_postgres(url) {
-            return false;
-        }
-        let Ok(parsed) = url::Url::parse(url) else {
-            return false;
-        };
-        let modes: Vec<String> = parsed
-            .query_pairs()
-            .filter(|(key, _)| key == "sslmode")
-            .map(|(_, value)| value.into_owned())
-            .collect();
-        !modes.is_empty()
-            && modes
+        postgres_ssl_modes(url).is_some_and(|modes| {
+            modes
                 .iter()
                 .all(|mode| TLS_SSLMODES.contains(&mode.as_str()))
+        })
+    }
+
+    /// True when every `sslmode` in a Postgres URL is `verify-full`, which
+    /// verifies both the certificate chain and the configured hostname.
+    pub fn postgres_url_authenticates_peer(url: &str) -> bool {
+        postgres_ssl_modes(url).is_some_and(|modes| {
+            modes
+                .iter()
+                .all(|mode| mode == AUTHENTICATED_TLS_SSLMODE)
+        })
     }
 
     pub fn engine_name(&self) -> &'static str {
@@ -1668,6 +1683,26 @@ mod tests {
         ));
         assert!(!enforce("sqlite://dev.sqlite?sslmode=require"));
         assert!(!enforce("not a url"));
+    }
+
+    #[test]
+    fn only_verify_full_authenticates_postgres_peer() {
+        let authenticate = SqlStore::postgres_url_authenticates_peer;
+        assert!(!authenticate("postgres://u@db/app?sslmode=require"));
+        assert!(!authenticate("postgres://u@db/app?sslmode=verify-ca"));
+        assert!(authenticate(
+            "postgres://u@db/app?application_name=g&sslmode=verify-full"
+        ));
+        assert!(authenticate(
+            "postgres://u@db/app?sslmode=verify-full&sslmode=verify-full"
+        ));
+        assert!(!authenticate(
+            "postgres://u@db/app?sslmode=verify-full&sslmode=require"
+        ));
+        assert!(!authenticate("postgres://u@db/app"));
+        assert!(!authenticate(
+            "sqlite://dev.sqlite?sslmode=verify-full"
+        ));
     }
 
     #[test]
