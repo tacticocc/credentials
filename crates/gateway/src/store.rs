@@ -109,8 +109,11 @@ pub struct WorkspaceRow {
     pub kms_key_ref: String,
     pub credential_hash: [u8; 32],
     pub audit_seq: u64,
-    /// Unix seconds after which a `deleting` workspace is shredded. `None`
-    /// while the workspace is active.
+    /// Stays true after customer key rows are deleted so retries never
+    /// misreport an end-to-end workspace as cryptographically shredded.
+    pub has_customer_key: bool,
+    /// Unix seconds after which a `deleting` workspace reaches its terminal
+    /// `shredded` or `deleted` state. `None` while the workspace is active.
     pub delete_after: Option<u64>,
 }
 
@@ -267,6 +270,9 @@ pub trait Store: Send + Sync {
         at: u64,
     ) -> Result<(), ApiError>;
     async fn delete_secret_material(&self, workspace_id: Uuid) -> Result<(), ApiError>;
+    /// Remove server-held end-to-end key metadata and recovery wraps. The
+    /// durable workspace marker remains so a retry cannot claim crypto-shred.
+    async fn delete_customer_key_material(&self, workspace_id: Uuid) -> Result<(), ApiError>;
     async fn workspaces_with_status(&self, status: &str) -> Result<Vec<WorkspaceRow>, ApiError>;
     async fn audit_tip(&self, workspace_id: Uuid) -> Result<Option<(u64, [u8; 32])>, ApiError>;
     async fn insert_checkpoint(&self, row: CheckpointRow) -> Result<(), ApiError>;
@@ -789,6 +795,17 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    async fn delete_customer_key_material(&self, workspace_id: Uuid) -> Result<(), ApiError> {
+        let mut state = lock(&self.inner);
+        state
+            .workspace_keys
+            .retain(|_, key| key.workspace_id != workspace_id);
+        state
+            .recipients
+            .retain(|_, recipient| recipient.workspace_id != workspace_id);
+        Ok(())
+    }
+
     async fn workspaces_with_status(&self, status: &str) -> Result<Vec<WorkspaceRow>, ApiError> {
         Ok(lock(&self.inner)
             .workspaces
@@ -857,6 +874,9 @@ impl Store for MemoryStore {
             return Err(ApiError::BadRequest);
         }
         self.write_checked(|state| {
+            if !state.workspaces.contains_key(&row.workspace_id) {
+                return Err(ApiError::NotFound);
+            }
             if state
                 .workspace_keys
                 .values()
@@ -864,6 +884,11 @@ impl Store for MemoryStore {
             {
                 return Err(ApiError::BadRequest);
             }
+            state
+                .workspaces
+                .get_mut(&row.workspace_id)
+                .expect("workspace checked")
+                .has_customer_key = true;
             state.workspace_keys.insert(row.id, row);
             Ok(())
         })
