@@ -269,6 +269,14 @@ pub trait Store: Send + Sync {
     async fn delete_secret_material(&self, workspace_id: Uuid) -> Result<(), ApiError>;
     async fn workspaces_with_status(&self, status: &str) -> Result<Vec<WorkspaceRow>, ApiError>;
     async fn audit_tip(&self, workspace_id: Uuid) -> Result<Option<(u64, [u8; 32])>, ApiError>;
+    /// Return the anchored event and every following event in sequence order.
+    /// Implementations must read the complete window in one snapshot or
+    /// critical section so a writer cannot swap histories during validation.
+    async fn audit_window_from(
+        &self,
+        workspace_id: Uuid,
+        anchored_seq: u64,
+    ) -> Result<Vec<AuditRecord>, ApiError>;
     async fn insert_checkpoint(&self, row: CheckpointRow) -> Result<(), ApiError>;
     async fn latest_checkpoint(
         &self,
@@ -810,6 +818,19 @@ impl Store for MemoryStore {
         Ok(Some((workspace.audit_seq, hash)))
     }
 
+    async fn audit_window_from(
+        &self,
+        workspace_id: Uuid,
+        anchored_seq: u64,
+    ) -> Result<Vec<AuditRecord>, ApiError> {
+        Ok(lock(&self.inner)
+            .audits
+            .iter()
+            .filter(|event| event.workspace_id == workspace_id && event.seq >= anchored_seq)
+            .cloned()
+            .collect())
+    }
+
     async fn insert_checkpoint(&self, row: CheckpointRow) -> Result<(), ApiError> {
         lock(&self.inner).checkpoints.push(row);
         Ok(())
@@ -1053,6 +1074,53 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), "bad_request");
+    }
+
+    #[tokio::test]
+    async fn audit_window_starts_at_the_anchor() {
+        let store = MemoryStore::new();
+        let workspace_id = Uuid::now_v7();
+        lock(&store.inner).workspaces.insert(
+            workspace_id,
+            WorkspaceRow {
+                id: workspace_id,
+                status: "active".into(),
+                kms_key_ref: "memory".into(),
+                credential_hash: [0; 32],
+                audit_seq: 0,
+                delete_after: None,
+            },
+        );
+        let first = store
+            .append_audit(AuditDraft {
+                workspace_id,
+                agent_id: None,
+                event_type: "workspace.created".into(),
+                occurred_at_nanos: 1,
+                fields: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let second = store
+            .append_audit(AuditDraft {
+                workspace_id,
+                agent_id: None,
+                event_type: "secret.created".into(),
+                occurred_at_nanos: 2,
+                fields: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        let window = store
+            .audit_window_from(workspace_id, first.seq)
+            .await
+            .unwrap();
+        assert_eq!(window.len(), 2);
+        assert_eq!(window[0].seq, first.seq);
+        assert_eq!(window[0].hash, first.hash);
+        assert_eq!(window[1].seq, second.seq);
+        assert_eq!(window[1].hash, second.hash);
     }
 
     fn dummy_version(mode: WrapMode) -> VersionRow {
