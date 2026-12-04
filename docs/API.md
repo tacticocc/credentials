@@ -16,7 +16,7 @@ Admin routes use `Authorization: Bearer` and the workspace credential. Inject us
 
 ## Delivery
 
-`proxy` is the delivery mode on the public listener. The gateway calls an `https` URL. The URL has no user info and no port. The method is `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, or `DELETE`. The gateway sets the policy header. It sends the optional `content_type` field as `Content-Type`. It does not follow a redirect. It does not copy the policy header into the response. It stops after 30 seconds or after 8 MiB of response. It does not return a response that contains the secret or the header value. That check skips a value shorter than 8 bytes. The public listener rejects `env` and `header`.
+`proxy` is the delivery mode on the public listener. The gateway calls an `https` URL. The URL has no user info and no port. The method is `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, or `DELETE`. The gateway sets the policy header. It sends the optional `content_type` field as `Content-Type`. It does not follow a redirect. It stops after 30 seconds or after 8 MiB of response. Proxy delivery returns the upstream status and an empty body. It rejects an exact reflection at every secret length and wipes all other upstream response bodies, including encoded or escaped values. The public listener rejects `env` and `header`.
 
 A policy host is a public DNS name. The gateway rejects an IP address, `localhost`, a single-label name, and the suffixes `.localhost`, `.local`, `.internal`, `.lan`, and `.home.arpa`. The upstream client refuses a name that resolves to a loopback, private, or link-local address. The upstream client ignores proxy settings from the environment. The policy header name is an HTTP token. It is not `Host`, `Content-Type`, `Content-Length`, or another framing header. The `env_name` is a POSIX variable name.
 
@@ -30,7 +30,7 @@ For a `wrap_mode = e2e` row, `POST /v1/inject` returns the ciphertext fields and
 
 The grant states the workspace, the secret, the version, the workspace key, the agent, the secret name, and the delivery mode. It states `iat` and `exp`. The lifetime is 60 seconds. It holds the SHA-256 of the ciphertext. A proxy grant also holds the method, the URL, the host, the body hash, the content type, the header name, and the header format.
 
-`credentials-injector deliver` verifies the signature before it reads the grant. It rejects an unsigned grant. For `proxy` it sends the request itself and writes only the upstream response. It applies the same method list, size limit, timeouts, and secret-in-response check as the gateway. For `header` and `env` it writes `{ "header_name", "value" }` or `{ "env_name", "value" }` to a new file. Those two modes hand the plaintext to the caller.
+`credentials-injector deliver` verifies the signature before it reads the grant. It rejects an unsigned grant. For `proxy` it sends the request itself, prints the upstream status, and writes an empty output file. It applies the same method list, size limit, timeouts, exact-reflection check, and response-body suppression as the gateway. For `header` and `env` it writes `{ "header_name", "value" }` or `{ "env_name", "value" }` to a new file. Those two modes hand the plaintext to the caller.
 
 ## Routes
 

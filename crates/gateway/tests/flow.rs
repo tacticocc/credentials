@@ -110,7 +110,8 @@ async fn proxy_inject_happy_path_writes_the_audit_chain() {
         .inject(request_with_body(&session.token, &proof, htu))
         .await
         .unwrap();
-    assert_eq!(response.body, b"upstream-ok");
+    assert_eq!(response.upstream_status, 200);
+    assert!(response.body.is_empty());
     assert_eq!(
         env.upstream.last_value().as_deref(),
         Some("Bearer sk-test-value")
@@ -196,7 +197,8 @@ async fn a_new_version_does_not_replace_the_previous_ciphertext() {
         .inject(request(&session.token, &proof, htu))
         .await
         .unwrap();
-    assert_eq!(response.body, b"upstream-ok");
+    assert_eq!(response.upstream_status, 200);
+    assert!(response.body.is_empty());
     assert_eq!(
         env.upstream.last_value().as_deref(),
         Some("Bearer version-two")

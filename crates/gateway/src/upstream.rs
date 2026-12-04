@@ -10,7 +10,7 @@ use crate::ApiError;
 pub const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time allowed for the whole upstream call, body included.
 pub const UPSTREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
-/// Largest upstream response body passed back to the agent.
+/// Largest upstream response body buffered before the gateway discards it.
 pub const MAX_UPSTREAM_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// Largest request body sent upstream.
 pub const MAX_UPSTREAM_REQUEST_BYTES: usize = 8 * 1024 * 1024;

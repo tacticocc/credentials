@@ -155,7 +155,7 @@ The default is 5 minutes.
 Two deliveries behave differently.
 Both are in v1.
 
-- **Proxy injection.** The injecting process sends the secret to the upstream host. The agent receives the upstream response and does not receive the secret. A compromised agent can still cause calls to allowed hosts for the life of the session. The allowed hosts are the intersection of the token scope and the delivery policy. That is the capability the session was granted. The agent cannot leave with a reusable copy of the secret.
+- **Proxy injection.** The injecting process sends the secret to the upstream host. The agent receives only the upstream status; the response body is wiped. A compromised agent can still cause calls to allowed hosts for the life of the session. The allowed hosts are the intersection of the token scope and the delivery policy. That is the capability the session was granted. The agent cannot leave with a reusable copy of the secret.
 - **Environment or header injection.**
 A local supervisor or the injector receives the plaintext over the local channel.
 It places the plaintext in the environment or on an outbound header. A process that can read its own environment, or that memory, can copy the secret. Scope and lifetime limit which secrets are present. This delivery exists for an integration that cannot use the proxy. Proxy is the default. Momentum should use proxy for an outbound API key.
@@ -1200,15 +1200,14 @@ It does not include secret plaintext, because the log never stored that plaintex
 
 | Mode | Who sees the plaintext | When to use it |
 | --- | --- | --- |
-| `proxy` | The injecting process and the upstream host. The agent sees the upstream response. | Default. API keys. Momentum should use this mode. |
+| `proxy` | The injecting process and the upstream host. The agent sees only the upstream status. | Default. API keys. Momentum should use this mode. |
 | `header` | The local injector, which sets one header on a connection to an allowed host. | The process must open the socket itself and cannot use the proxy. |
 | `env` | A local supervisor, which sets one environment variable and then starts the child. | A tool that only reads an environment variable. |
 
 Serve `proxy` on the public TLS listener.
-The response body is the upstream response.
-Do not copy the secret header back.
-If the upstream response contains the secret, do not special-case it.
-Choose the delivery policy with that exposure in mind.
+Return only the upstream status.
+Reject exact reflections at every secret length, then wipe every other upstream response body.
+Do not expose arbitrary response bytes, including encoded, escaped, or segmented secret values.
 
 Reject `env` and `header` on the public listener.
 They require a local channel.
@@ -1269,7 +1268,7 @@ POST /v1/inject
       delivery: "proxy",
       request: { method, url, headers, body }
     }
-    response: the upstream status, headers, and body
+    response: the upstream status and an empty body
 ```
 
 The local channel uses the same authorization plus the peer check:

@@ -96,7 +96,7 @@ paths:
         - agentToken: []
       responses:
         "200":
-          description: Upstream status and base64 body. Proxy is the public-listener mode. The method is GET, HEAD, POST, PUT, PATCH, or DELETE. A response that contains the secret is refused. For an end-to-end secret the body is ciphertext plus grant, grant_signature, and grant_kid. On the local socket, env and header return base64 of {env_name,value} or {header_name,value}. The public listener refuses those modes.
+          description: Upstream status and base64 body. For a gateway-opened proxy secret the body is empty; the method is GET, HEAD, POST, PUT, PATCH, or DELETE, and every upstream response body is wiped. For an end-to-end secret the body is ciphertext plus grant, grant_signature, and grant_kid for the customer injector. On the local socket, env and header return base64 of {env_name,value} or {header_name,value}. The public listener refuses those modes.
         "503":
           description: Audit append failed, the anchor lagged, or the KMS is down.
   /v1/audit:

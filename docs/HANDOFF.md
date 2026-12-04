@@ -75,7 +75,7 @@ Bind each DPoP proof to the request method, the request URI, and the access toke
 
 Sign every end-to-end release. The injector verifies the grant signature before it reads a grant field. It rejects an unsigned grant. Change the grant format in the gateway and in the injector together. `crates/injector/tests/gateway_grant.rs` links both and fails on drift.
 
-Do not return a proxy response that contains the secret. Do not add `TRACE` or `CONNECT` to the method list.
+Do not return an upstream proxy response body. Return only its status, and do not add `TRACE` or `CONNECT` to the method list.
 
 ## Gaps that need hardware or a paid account
 
@@ -117,7 +117,7 @@ OIDC discovery is not cached. `/v1/login` allows 16 concurrent identity-provider
 
 `unwrap_kek` in the dev gateway makes a synchronous KMS call on an async thread. The production control plane does not reach that code.
 
-The secret-in-response check compares exact bytes. It does not catch a base64 or URL-encoded copy. It skips a value shorter than 8 bytes. An allow-listed host is still inside the trust boundary.
+Proxy delivery rejects exact secret reflections at every length, then wipes all other upstream response bodies before returning only the status.
 
 The TLS listener has a handshake timeout and a header timeout. A slow request body after the headers has no timeout.
 
