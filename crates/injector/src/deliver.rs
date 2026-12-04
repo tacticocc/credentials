@@ -7,7 +7,8 @@ use std::time::Duration;
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::grant::{safe_header_text, GrantDelivery, HttpMethod, VerifiedGrant};
+use crate::grant::{safe_header_text, GrantDelivery, HttpMethod};
+use crate::intent::AuthorizedGrant;
 use crate::json::{handoff_json, sha256_hex};
 use crate::InjectorError;
 
@@ -190,7 +191,7 @@ pub enum Delivered {
     Env(EnvHandoff),
 }
 
-/// Open the grant's ciphertext and perform the delivery it authorises.
+/// Open an independently authorized grant and perform its delivery.
 ///
 /// Proxy: the injector sends the one request the grant names, with the secret
 /// in one header, and returns only the upstream status and body. `body` must
@@ -201,11 +202,12 @@ pub enum Delivered {
 /// hand-off. These are the only paths where plaintext leaves this function.
 /// `body` must be empty for them.
 pub async fn deliver<T: Transport>(
-    grant: &VerifiedGrant,
+    authorized: &AuthorizedGrant<'_>,
     decapsulation_key: &[u8; 32],
     body: &[u8],
     transport: &T,
 ) -> Result<Delivered, InjectorError> {
+    let grant = authorized.grant;
     match &grant.delivery {
         GrantDelivery::Proxy(policy) => {
             if sha256_hex(body) != policy.body_sha256 {

@@ -1,6 +1,6 @@
 //! Customer-run injector CLI. The secret value is never printed.
 //!
-//! `deliver` verifies a signed grant and performs its delivery.
+//! `deliver` verifies a signed grant, checks customer intent, and performs it.
 //! `import-dotenv` seals a `.env` file into `POST /v1/e2e-secrets` bodies.
 
 use std::fmt::Display;
@@ -13,15 +13,15 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use credentials_crypto::E2E_ENCAPSULATION_KEY_LEN;
 use credentials_injector::{
-    deliver, grant_from_inject_response, import_dotenv, submission_json, verify_grant, Delivered,
-    ReqwestTransport, SubmissionPolicy,
+    authorize_grant, deliver, grant_from_inject_response, import_dotenv, parse_delivery_intent,
+    submission_json, verify_grant, Delivered, ReqwestTransport, SubmissionPolicy,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const USAGE: &str = "usage:
   credentials-injector deliver --key <decapsulation-key-file> --control-plane-key <file>
-      --grant <file> [--body <file>] --out <file>
+      --grant <file> --intent <customer-intent-file> [--body <file>] --out <file>
   credentials-injector import-dotenv --env-file <file> --encapsulation-key <file>
       --workspace-id <uuid> --workspace-key-id <uuid> [--prefix <prefix>]
       [--host <host>]... [--header-name <name>] [--header-format <format>]
@@ -129,6 +129,7 @@ async fn run_deliver(mut args: Args) -> Result<(), Failure> {
     let key_path = args.required("--key")?;
     let control_plane_path = args.required("--control-plane-key")?;
     let grant_path = args.required("--grant")?;
+    let intent_path = args.required("--intent")?;
     let body_path = args.optional("--body")?;
     let out_path = args.required("--out")?;
     args.finish()?;
@@ -143,6 +144,12 @@ async fn run_deliver(mut args: Args) -> Result<(), Failure> {
         .as_secs();
     let verified = verify_grant(&control_plane_key, &grant, now)
         .map_err(|err| failed("verifying the grant", err))?;
+    let intent = std::fs::read(&intent_path)
+        .map_err(|err| failed("reading the customer intent", err))?;
+    let intent = parse_delivery_intent(&intent)
+        .map_err(|err| failed("checking the customer intent", err))?;
+    let authorized = authorize_grant(&verified, &intent)
+        .map_err(|err| failed("authorizing the grant", err))?;
     let body = match body_path {
         Some(path) => std::fs::read(&path).map_err(|err| failed("reading the body", err))?,
         None => Vec::new(),
@@ -152,7 +159,7 @@ async fn run_deliver(mut args: Args) -> Result<(), Failure> {
 
     // Create the output first so a refused path does not cost an upstream call.
     let mut out = create_private(&out_path).map_err(|err| failed("creating the output", err))?;
-    let delivered = match deliver(&verified, &key, &body, &transport).await {
+    let delivered = match deliver(&authorized, &key, &body, &transport).await {
         Ok(delivered) => delivered,
         Err(err) => {
             drop(out);

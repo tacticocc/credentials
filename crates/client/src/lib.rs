@@ -228,7 +228,8 @@ impl CredentialsClient {
     /// derives DPoP `htu` from the request it receives.
     ///
     /// For an end-to-end secret, `InjectResult::body` is the base64 of the
-    /// signed grant that `credentials-injector deliver` consumes.
+    /// signed grant that `credentials-injector deliver` consumes after it
+    /// matches independently managed customer delivery intent.
     pub async fn inject(
         &self,
         token: &str,

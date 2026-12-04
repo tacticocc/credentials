@@ -1,10 +1,10 @@
 //! Customer-run injector for end-to-end secrets.
 //!
 //! The control plane never links this crate. `POST /v1/inject` returns a
-//! signed grant for `wrap_mode = e2e`. This crate checks the grant signature
-//! and its delivery policy, opens the ciphertext with the workspace
-//! decapsulation key, and performs the delivery the grant names. This process
-//! does not accept a tenant KEK.
+//! signed grant for `wrap_mode = e2e`. This crate checks the grant signature,
+//! requires it to match customer-controlled delivery intent, opens the
+//! ciphertext with the workspace decapsulation key, and performs only that
+//! delivery. This process does not accept a tenant KEK.
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +12,7 @@ mod deliver;
 mod dotenv;
 mod error;
 mod grant;
+mod intent;
 mod json;
 #[cfg(test)]
 mod tests;
@@ -28,4 +29,8 @@ pub use error::InjectorError;
 pub use grant::{
     grant_from_inject_response, verify_grant, GrantDelivery, HttpMethod, ProxyPolicy,
     VerifiedGrant, GRANT_SIGNING_PREFIX, MAX_CLOCK_SKEW_SECS, MAX_GRANT_LIFETIME_SECS,
+};
+pub use intent::{
+    authorize_grant, parse_delivery_intent, AuthorizedGrant, DeliveryIntent, ExpectedDelivery,
+    ProxyIntent,
 };

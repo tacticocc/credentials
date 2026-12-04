@@ -22,4 +22,4 @@ Build the DPoP `htu` from the request URL. Do not send a different `htu` in a he
 
 ## Limits of this build
 
-The dev process decrypts `wrap_mode = gateway` rows. The production control plane does not open `wrap_mode = e2e` rows. It returns ciphertext and a signed grant. Give both to `credentials-injector deliver`. Do not store a valuable secret in the dev key file.
+The dev process decrypts `wrap_mode = gateway` rows. The production control plane does not open `wrap_mode = e2e` rows. It returns ciphertext and a signed grant. Give both to `credentials-injector deliver` together with a customer-managed `--intent` file that pins the workspace, customer-generated secret ID, secret name, and expected delivery fields. Keep that intent with customer configuration and never derive it from the grant or another control-plane response. Do not store a valuable secret in the dev key file.

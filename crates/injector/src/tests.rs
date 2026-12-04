@@ -10,8 +10,9 @@ use uuid::Uuid;
 
 use crate::json::{b64_decode, b64_encode, sha256_hex};
 use crate::{
-    deliver, grant_from_inject_response, verify_grant, Delivered, GrantDelivery, InjectorError,
-    Outbound, Transport, UpstreamResponse, VerifiedGrant, GRANT_SIGNING_PREFIX, MAX_RESPONSE_BYTES,
+    authorize_grant, deliver, grant_from_inject_response, parse_delivery_intent, verify_grant,
+    AuthorizedGrant, Delivered, DeliveryIntent, GrantDelivery, InjectorError, Outbound, Transport,
+    UpstreamResponse, VerifiedGrant, GRANT_SIGNING_PREFIX, MAX_RESPONSE_BYTES,
 };
 
 const NOW: u64 = 1_800_000_000;
@@ -121,6 +122,54 @@ impl Fixture {
     fn verify(&self) -> Result<VerifiedGrant, InjectorError> {
         verify_grant(&self.public(), &self.grant(), NOW)
     }
+
+    fn intent_json(&self) -> Value {
+        let mut intent = json!({
+            "v": 1,
+            "workspace_id": self.auth["workspace_id"].clone(),
+            "secret_id": self.auth["secret_id"].clone(),
+            "secret_name": self.auth["secret_name"].clone(),
+            "delivery": self.auth["delivery"].clone(),
+        });
+        match self.auth["delivery"].as_str().unwrap() {
+            "proxy" => {
+                for field in [
+                    "method",
+                    "url",
+                    "content_type",
+                    "header_name",
+                    "header_format",
+                ] {
+                    intent[field] = self.auth[field].clone();
+                }
+            }
+            "header" => {
+                intent["header_name"] = self.auth["header_name"].clone();
+                intent["header_format"] = self.auth["header_format"].clone();
+            }
+            "env" => intent["env_name"] = self.auth["env_name"].clone(),
+            _ => panic!("fixture has an unsupported delivery"),
+        }
+        intent
+    }
+
+    fn intent(&self) -> DeliveryIntent {
+        parse_delivery_intent(&serde_json::to_vec(&self.intent_json()).unwrap()).unwrap()
+    }
+
+    fn authorize<'grant>(&self, grant: &'grant VerifiedGrant) -> AuthorizedGrant<'grant> {
+        authorize_grant(grant, &self.intent()).unwrap()
+    }
+}
+
+fn assert_intent_mismatch(mut fixture: Fixture, mutate: impl FnOnce(&mut Fixture)) {
+    let customer_intent = fixture.intent();
+    mutate(&mut fixture);
+    let signer_authorized = fixture.verify().unwrap();
+    assert_eq!(
+        authorize_grant(&signer_authorized, &customer_intent).unwrap_err(),
+        InjectorError::IntentMismatch
+    );
 }
 
 #[derive(Default)]
@@ -174,9 +223,10 @@ impl Transport for Recorder {
 async fn proxy_sends_one_header_and_returns_only_the_upstream_body() {
     let fixture = Fixture::new();
     let grant = fixture.verify().unwrap();
+    let authorized = fixture.authorize(&grant);
     assert_eq!(grant.secret_name, "prod/openai/api_key");
     let recorder = Recorder::replying(b"upstream-ok");
-    let delivered = deliver(&grant, fixture.key(), BODY, &recorder)
+    let delivered = deliver(&authorized, fixture.key(), BODY, &recorder)
         .await
         .unwrap();
     let Delivered::Proxy(response) = delivered else {
@@ -197,8 +247,9 @@ async fn proxy_sends_one_header_and_returns_only_the_upstream_body() {
 async fn a_grant_opens_only_with_the_customer_key() {
     let fixture = Fixture::new();
     let grant = fixture.verify().unwrap();
+    let authorized = fixture.authorize(&grant);
     let recorder = Recorder::default();
-    let err = deliver(&grant, &[9u8; 32], BODY, &recorder)
+    let err = deliver(&authorized, &[9u8; 32], BODY, &recorder)
         .await
         .unwrap_err();
     assert_eq!(err, InjectorError::Open);
@@ -329,6 +380,66 @@ fn ids_version_and_ciphertext_hash_must_match() {
 }
 
 #[test]
+fn customer_intent_rejects_signer_forged_egress_before_decryption() {
+    assert_intent_mismatch(Fixture::new(), |fixture| {
+        fixture.auth["host"] = json!("attacker.example");
+        fixture.auth["url"] = json!("https://attacker.example/collect");
+    });
+    assert_intent_mismatch(Fixture::new(), |fixture| {
+        fixture.auth["method"] = json!("PUT");
+    });
+    assert_intent_mismatch(Fixture::new(), |fixture| {
+        fixture.auth["header_name"] = json!("X-Api-Key");
+    });
+    assert_intent_mismatch(Fixture::new(), |fixture| {
+        fixture.auth["header_format"] = json!("Token {value}");
+    });
+    assert_intent_mismatch(Fixture::new(), |fixture| {
+        fixture.auth["content_type"] = json!("text/plain");
+    });
+    assert_intent_mismatch(Fixture::new(), |fixture| {
+        let forged_id = Uuid::now_v7().to_string();
+        fixture.auth["secret_id"] = json!(forged_id);
+        fixture.outer["secret_id"] = fixture.auth["secret_id"].clone();
+    });
+    assert_intent_mismatch(Fixture::new(), |fixture| {
+        fixture.auth["secret_name"] = json!("prod/other/api_key");
+    });
+    assert_intent_mismatch(Fixture::new(), |fixture| {
+        fixture.auth["delivery"] = json!("env");
+        fixture.auth["env_name"] = json!("OPENAI_API_KEY");
+    });
+}
+
+#[test]
+fn customer_intent_requires_an_exact_valid_schema() {
+    let fixture = Fixture::new();
+    let valid = fixture.intent_json();
+    assert!(parse_delivery_intent(&serde_json::to_vec(&valid).unwrap()).is_ok());
+
+    let mut extra = valid.clone();
+    extra["grant"] = json!("control-plane supplied");
+    assert_eq!(
+        parse_delivery_intent(&serde_json::to_vec(&extra).unwrap()).unwrap_err(),
+        InjectorError::Intent
+    );
+
+    let mut missing = valid.clone();
+    missing.as_object_mut().unwrap().remove("secret_id");
+    assert_eq!(
+        parse_delivery_intent(&serde_json::to_vec(&missing).unwrap()).unwrap_err(),
+        InjectorError::Intent
+    );
+
+    let mut unsafe_url = valid;
+    unsafe_url["url"] = json!("https://api.openai.com:443/v1");
+    assert_eq!(
+        parse_delivery_intent(&serde_json::to_vec(&unsafe_url).unwrap()).unwrap_err(),
+        InjectorError::Intent
+    );
+}
+
+#[test]
 fn only_the_six_methods_are_allowed() {
     for method in ["TRACE", "CONNECT", "OPTIONS", "get", ""] {
         let mut fixture = Fixture::new();
@@ -364,10 +475,16 @@ fn header_names_and_formats_are_checked() {
 async fn a_body_that_does_not_match_the_hash_is_rejected() {
     let fixture = Fixture::new();
     let grant = fixture.verify().unwrap();
+    let authorized = fixture.authorize(&grant);
     let recorder = Recorder::default();
-    let err = deliver(&grant, fixture.key(), b"{\"model\":\"y\"}", &recorder)
-        .await
-        .unwrap_err();
+    let err = deliver(
+        &authorized,
+        fixture.key(),
+        b"{\"model\":\"y\"}",
+        &recorder,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err, InjectorError::BodyMismatch);
     assert!(recorder.seen().is_none());
 }
@@ -380,8 +497,9 @@ async fn an_empty_body_hashes_the_empty_string() {
         json!("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     fixture.auth["content_type"] = Value::Null;
     let grant = fixture.verify().unwrap();
+    let authorized = fixture.authorize(&grant);
     let recorder = Recorder::replying(b"ok");
-    deliver(&grant, fixture.key(), b"", &recorder)
+    deliver(&authorized, fixture.key(), b"", &recorder)
         .await
         .unwrap();
     let seen = recorder.seen().unwrap();
@@ -393,12 +511,13 @@ async fn an_empty_body_hashes_the_empty_string() {
 async fn a_response_that_reflects_the_secret_is_withheld() {
     let fixture = Fixture::new();
     let grant = fixture.verify().unwrap();
+    let authorized = fixture.authorize(&grant);
     for body in [
         b"echo: sk-injector".to_vec(),
         b"{\"auth\":\"Bearer sk-injector\"}".to_vec(),
     ] {
         let recorder = Recorder::replying(&body);
-        let err = deliver(&grant, fixture.key(), BODY, &recorder)
+        let err = deliver(&authorized, fixture.key(), BODY, &recorder)
             .await
             .unwrap_err();
         assert_eq!(err, InjectorError::Reflected);
@@ -409,8 +528,9 @@ async fn a_response_that_reflects_the_secret_is_withheld() {
 async fn an_oversized_response_is_rejected() {
     let fixture = Fixture::new();
     let grant = fixture.verify().unwrap();
+    let authorized = fixture.authorize(&grant);
     let recorder = Recorder::replying(&vec![b'a'; MAX_RESPONSE_BYTES + 1]);
-    let err = deliver(&grant, fixture.key(), BODY, &recorder)
+    let err = deliver(&authorized, fixture.key(), BODY, &recorder)
         .await
         .unwrap_err();
     assert_eq!(err, InjectorError::ResponseTooLarge);
@@ -420,8 +540,9 @@ async fn an_oversized_response_is_rejected() {
 async fn a_secret_with_a_line_break_never_reaches_a_header() {
     let fixture = Fixture::with_secret(b"sk-1\r\nX-Evil: 1");
     let grant = fixture.verify().unwrap();
+    let authorized = fixture.authorize(&grant);
     let recorder = Recorder::default();
-    let err = deliver(&grant, fixture.key(), BODY, &recorder)
+    let err = deliver(&authorized, fixture.key(), BODY, &recorder)
         .await
         .unwrap_err();
     assert_eq!(err, InjectorError::HeaderValue);
@@ -432,9 +553,10 @@ async fn a_secret_with_a_line_break_never_reaches_a_header() {
 async fn header_delivery_hands_off_the_formatted_header() {
     let fixture = Fixture::new().header();
     let grant = fixture.verify().unwrap();
+    let authorized = fixture.authorize(&grant);
     assert!(matches!(grant.delivery, GrantDelivery::Header { .. }));
     let recorder = Recorder::default();
-    let Delivered::Header(handoff) = deliver(&grant, fixture.key(), b"", &recorder)
+    let Delivered::Header(handoff) = deliver(&authorized, fixture.key(), b"", &recorder)
         .await
         .unwrap()
     else {
@@ -447,7 +569,7 @@ async fn header_delivery_hands_off_the_formatted_header() {
     assert_eq!(json["value"], "Bearer sk-injector");
     assert!(recorder.seen().is_none());
 
-    let err = deliver(&grant, fixture.key(), b"x", &recorder)
+    let err = deliver(&authorized, fixture.key(), b"x", &recorder)
         .await
         .unwrap_err();
     assert_eq!(err, InjectorError::Policy);
@@ -457,8 +579,9 @@ async fn header_delivery_hands_off_the_formatted_header() {
 async fn env_delivery_hands_off_the_variable() {
     let fixture = Fixture::new().env();
     let grant = fixture.verify().unwrap();
+    let authorized = fixture.authorize(&grant);
     let recorder = Recorder::default();
-    let Delivered::Env(handoff) = deliver(&grant, fixture.key(), b"", &recorder)
+    let Delivered::Env(handoff) = deliver(&authorized, fixture.key(), b"", &recorder)
         .await
         .unwrap()
     else {
