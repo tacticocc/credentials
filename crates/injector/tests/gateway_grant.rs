@@ -172,7 +172,7 @@ async fn the_injector_delivers_a_proxy_grant_from_the_control_plane() {
         panic!("a proxy grant must end in a proxy response");
     };
     assert_eq!(response.status, 200);
-    assert_eq!(response.body, b"upstream-ok");
+    assert!(response.body.is_empty());
 
     let seen = recorder.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);

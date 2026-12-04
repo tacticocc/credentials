@@ -171,7 +171,7 @@ impl Transport for Recorder {
 }
 
 #[tokio::test]
-async fn proxy_sends_one_header_and_returns_only_the_upstream_body() {
+async fn proxy_sends_one_header_and_returns_only_the_upstream_status() {
     let fixture = Fixture::new();
     let grant = fixture.verify().unwrap();
     assert_eq!(grant.secret_name, "prod/openai/api_key");
@@ -183,7 +183,7 @@ async fn proxy_sends_one_header_and_returns_only_the_upstream_body() {
         panic!("expected proxy");
     };
     assert_eq!(response.status, 201);
-    assert_eq!(response.body, b"upstream-ok");
+    assert!(response.body.is_empty());
     let seen = recorder.seen().unwrap();
     assert_eq!(seen.method, "POST");
     assert_eq!(seen.url, "https://api.openai.com/v1/chat/completions");

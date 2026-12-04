@@ -78,7 +78,7 @@ The dev gateway listens on `127.0.0.1:8080`. Keep that port on the local machine
 
 Create a workspace on the loopback listener. Mint a short agent session. Call `POST /v1/inject` with the agent token and a DPoP proof.
 
-Use `proxy` on the public listener. The gateway calls the allow-listed `https` host. It accepts `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, and `DELETE`. It does not return a response that contains the secret. An allow-listed host that returns the secret in another encoding can still leak it. Allow-list only hosts that you trust.
+Use `proxy` on the public listener. The gateway calls the allow-listed `https` host. It accepts `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, and `DELETE`. Proxy delivery returns the upstream status only. It wipes the upstream response body instead of exposing arbitrary response bytes to the agent.
 
 Use `env` or `header` only on the local socket. Set `CREDENTIALS_LOCAL_DIR`. The directory mode is `0700`.
 

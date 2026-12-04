@@ -15,7 +15,7 @@ use credentials_crypto::{
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use zeroize::Zeroizing as ZeroizingBuf;
+use zeroize::{Zeroize, Zeroizing as ZeroizingBuf};
 
 use crate::anchor::{
     checkpoint_message, AuditAnchor, MemoryAnchor, AUDIT_ANCHOR_MAX_LAG, CHECKPOINT_EVERY_EVENTS,
@@ -47,11 +47,6 @@ pub const GRANT_TTL_SECS: u64 = 60;
 /// `GET /v1/audit` page size when `limit` is absent, and its ceiling.
 pub const AUDIT_PAGE_DEFAULT: u32 = 500;
 pub const AUDIT_PAGE_MAX: u32 = 1000;
-/// Shorter needles would match ordinary upstream bytes too often, so the
-/// reflection check skips them. A secret under 8 bytes is still caught when
-/// its formatted header value (for example `Bearer abc`) is 8 bytes or more.
-const MIN_REFLECTION_LEN: usize = 8;
-
 pub struct Clock;
 
 pub trait Now: Send + Sync {
@@ -174,6 +169,8 @@ pub struct InjectRequest {
 
 pub struct InjectResponse {
     pub upstream_status: u16,
+    /// Empty for gateway-opened proxy delivery; ciphertext grants and local
+    /// handoffs use this field for their explicitly defined payloads.
     pub body: Vec<u8>,
 }
 
@@ -1054,7 +1051,7 @@ impl Gateway {
                 let header_value =
                     format_header(format, plaintext.as_slice()).ok_or(ApiError::Forbidden)?;
                 let check_value = ZeroizingBuf::new(header_value.clone());
-                let forwarded = self
+                let mut forwarded = self
                     .upstream
                     .forward(Outbound {
                         method: request.method,
@@ -1065,10 +1062,12 @@ impl Gateway {
                         content_type: request.content_type,
                     })
                     .await;
-                if let Ok(inbound) = &forwarded {
-                    if reflects(&inbound.body, plaintext.as_slice())
-                        || reflects(&inbound.body, check_value.as_bytes())
-                    {
+                if let Ok(inbound) = &mut forwarded {
+                    let reflected = reflects(&inbound.body, plaintext.as_slice())
+                        || reflects(&inbound.body, check_value.as_bytes());
+                    let mut response_body = std::mem::take(&mut inbound.body);
+                    response_body.zeroize();
+                    if reflected {
                         let _ = self
                             .store
                             .append_audit(self.audit(
@@ -1995,15 +1994,13 @@ fn plain_authority(url: &str) -> bool {
     !authority.is_empty() && !authority.contains(['@', ':', '[', ']'])
 }
 
-/// True when `needle` occurs in `haystack`. Needles shorter than
-/// `MIN_REFLECTION_LEN` are skipped to avoid false positives.
+/// True when a nonempty `needle` occurs in `haystack`.
 fn reflects(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.len() < MIN_REFLECTION_LEN || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 struct GrantInput<'a> {

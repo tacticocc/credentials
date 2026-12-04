@@ -14,7 +14,7 @@ Keep the workspace credential in the control plane. Create secrets, agents, and 
 
 ## Runner
 
-Call `POST /v1/inject` with the agent token and a DPoP proof. Use `proxy` for an API key. The gateway calls the allow-listed HTTPS host. It sets the policy header. It does not return a response that contains the secret. Send `content_type` when the upstream host needs a `Content-Type` header.
+Call `POST /v1/inject` with the agent token and a DPoP proof. Use `proxy` for an API key. The gateway calls the allow-listed HTTPS host and sets the policy header. It returns the upstream status but wipes and suppresses the upstream response body. Send `content_type` when the upstream host needs a `Content-Type` header.
 
 The public listener rejects `env` and `header`. Set `CREDENTIALS_LOCAL_DIR` for a runner on the same machine. The socket is `credentials.sock`. The directory mode is `0700`. The socket mode is `0600`. The gateway drops a connection from a different uid. The decoded body is `{ "env_name", "value" }` or `{ "header_name", "value" }`. Header delivery does not forward the request.
 

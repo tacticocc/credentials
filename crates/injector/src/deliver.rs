@@ -11,7 +11,7 @@ use crate::grant::{safe_header_text, GrantDelivery, HttpMethod, VerifiedGrant};
 use crate::json::{handoff_json, sha256_hex};
 use crate::InjectorError;
 
-/// Largest upstream response body the injector returns.
+/// Largest upstream response body the injector buffers before discarding it.
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub const CONNECT_TIMEOUT_SECS: u64 = 5;
 pub const TOTAL_TIMEOUT_SECS: u64 = 30;
@@ -120,7 +120,7 @@ impl Transport for ReqwestTransport {
     }
 }
 
-/// Upstream result of a proxy delivery. The secret is not in it.
+/// Upstream result of a proxy delivery. `body` is always empty.
 pub struct ProxyResponse {
     pub status: u16,
     pub body: Vec<u8>,
@@ -193,9 +193,9 @@ pub enum Delivered {
 /// Open the grant's ciphertext and perform the delivery it authorises.
 ///
 /// Proxy: the injector sends the one request the grant names, with the secret
-/// in one header, and returns only the upstream status and body. `body` must
-/// hash to the grant's `body_sha256`. A response that contains the secret or
-/// the formatted header is refused.
+/// in one header, and returns only the upstream status. The request `body`
+/// must hash to the grant's `body_sha256`. An exact response reflection is
+/// refused, and every other response body is wiped without being returned.
 ///
 /// Header and env: the plaintext is returned to the caller for a local
 /// hand-off. These are the only paths where plaintext leaves this function.
@@ -226,10 +226,11 @@ pub async fn deliver<T: Transport>(
                 response.body.zeroize();
                 return Err(InjectorError::ResponseTooLarge);
             }
-            if contains(&response.body, &secret)
-                || contains(&response.body, header_value.as_bytes())
-            {
-                response.body.zeroize();
+            let reflected = contains(&response.body, &secret)
+                || contains(&response.body, header_value.as_bytes());
+            let mut response_body = std::mem::take(&mut response.body);
+            response_body.zeroize();
+            if reflected {
                 return Err(InjectorError::Reflected);
             }
             Ok(Delivered::Proxy(ProxyResponse {
