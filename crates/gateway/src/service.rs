@@ -1157,6 +1157,7 @@ impl Gateway {
         let grant = build_grant(&GrantInput {
             issuer: &self.issuer,
             kid: &self.signer.kid,
+            jti: Uuid::now_v7(),
             workspace_id,
             agent_id: Some(agent_id),
             secret,
@@ -2009,6 +2010,7 @@ fn reflects(haystack: &[u8], needle: &[u8]) -> bool {
 struct GrantInput<'a> {
     issuer: &'a str,
     kid: &'a str,
+    jti: Uuid,
     workspace_id: Uuid,
     agent_id: Option<Uuid>,
     secret: &'a SecretRow,
@@ -2024,7 +2026,7 @@ struct GrantInput<'a> {
 /// `GRANT_PREFIX || these bytes` exactly, so the verifier must check the
 /// bytes it received, not a re-serialisation.
 ///
-/// Fields: `v`, `iss`, `kid`, `workspace_id`, `secret_id`, `version_id`,
+/// Fields: `v`, `iss`, `kid`, `jti`, `workspace_id`, `secret_id`, `version_id`,
 /// `workspace_key_id`, `agent_id` (or null), `secret_name`, `delivery`,
 /// `iat`, `exp` (iat + 60), `ciphertext_sha256`; for proxy also `method`,
 /// `url`, `host`, `body_sha256`, `content_type` (or null), `header_name`,
@@ -2036,6 +2038,7 @@ fn build_grant(input: &GrantInput<'_>) -> Result<Vec<u8>, ApiError> {
     grant.insert("v".into(), Value::from(1u64));
     grant.insert("iss".into(), Value::from(input.issuer));
     grant.insert("kid".into(), Value::from(input.kid));
+    grant.insert("jti".into(), Value::from(input.jti.to_string()));
     grant.insert(
         "workspace_id".into(),
         Value::from(input.workspace_id.to_string()),

@@ -14,14 +14,14 @@ use base64::Engine;
 use credentials_crypto::E2E_ENCAPSULATION_KEY_LEN;
 use credentials_injector::{
     deliver, grant_from_inject_response, import_dotenv, submission_json, verify_grant, Delivered,
-    ReqwestTransport, SubmissionPolicy,
+    ReplayCache, ReqwestTransport, SubmissionPolicy,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const USAGE: &str = "usage:
   credentials-injector deliver --key <decapsulation-key-file> --control-plane-key <file>
-      --grant <file> [--body <file>] --out <file>
+      --grant <file> [--body <file>] --state-dir <private-directory> --out <file>
   credentials-injector import-dotenv --env-file <file> --encapsulation-key <file>
       --workspace-id <uuid> --workspace-key-id <uuid> [--prefix <prefix>]
       [--host <host>]... [--header-name <name>] [--header-format <format>]
@@ -130,6 +130,7 @@ async fn run_deliver(mut args: Args) -> Result<(), Failure> {
     let control_plane_path = args.required("--control-plane-key")?;
     let grant_path = args.required("--grant")?;
     let body_path = args.optional("--body")?;
+    let state_path = args.required("--state-dir")?;
     let out_path = args.required("--out")?;
     args.finish()?;
 
@@ -149,10 +150,11 @@ async fn run_deliver(mut args: Args) -> Result<(), Failure> {
     };
     let key = read_decapsulation_key(&key_path)?;
     let transport = ReqwestTransport::new().map_err(|err| failed("building the client", err))?;
+    let replay_cache = ReplayCache::new(state_path);
 
     // Create the output first so a refused path does not cost an upstream call.
     let mut out = create_private(&out_path).map_err(|err| failed("creating the output", err))?;
-    let delivered = match deliver(&verified, &key, &body, &transport).await {
+    let delivered = match deliver(verified, &key, &body, &transport, &replay_cache).await {
         Ok(delivered) => delivered,
         Err(err) => {
             drop(out);
