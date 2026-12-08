@@ -376,6 +376,7 @@ impl Gateway {
                     kms_key_ref: key_ref.clone(),
                     credential_hash: hash,
                     audit_seq: 0,
+                    has_customer_key: false,
                     delete_after: None,
                 },
                 KekRow {
@@ -1322,8 +1323,9 @@ impl Gateway {
                 vec![("delete_after".into(), AuditValue::U64(delete_after))],
             ))
             .await?;
-        // Dev rows go now; the root key is the shred. The control plane keeps
-        // the ciphertext until the deadline so a cancel can restore it.
+        // Dev secret rows go now; the root key shreds gateway-wrapped backups.
+        // A registered customer key still prevents an end-to-end shred claim.
+        // The control plane keeps ciphertext until a cancel deadline.
         if self.unwrap_secrets {
             self.store.delete_secret_material(workspace.id).await?;
         }
@@ -1386,25 +1388,35 @@ impl Gateway {
         Ok(())
     }
 
-    /// Shred every `deleting` workspace whose deadline has passed. A failure
-    /// on one workspace is logged and the loop moves on. Returns the number
-    /// shredded in this pass.
+    /// Finalize every `deleting` workspace whose deadline has passed. A dev
+    /// workspace without a customer key is shredded after root-key
+    /// destruction. An end-to-end workspace is deleted without claiming
+    /// customer-held keys are gone. A failure on one workspace is logged and
+    /// the loop moves on. Returns the number finalized in this pass.
     pub async fn poll_shreds(&self) -> Result<u32, ApiError> {
         let now = self.clock.unix_secs();
         let mut count = 0u32;
         for workspace in self.store.workspaces_with_status("deleting").await? {
-            match self.shred_if_due(&workspace, now).await {
+            match self.finalize_deletion_if_due(&workspace, now).await {
                 Ok(true) => count += 1,
                 Ok(false) => {}
                 Err(err) => {
-                    tracing::warn!(workspace_id = %workspace.id, error = %err, "workspace shred failed");
+                    tracing::warn!(workspace_id = %workspace.id, error = %err, "workspace deletion finalization failed");
                 }
             }
         }
         Ok(count)
     }
 
-    async fn shred_if_due(&self, workspace: &WorkspaceRow, now: u64) -> Result<bool, ApiError> {
+    async fn finalize_deletion_if_due(
+        &self,
+        workspace: &WorkspaceRow,
+        now: u64,
+    ) -> Result<bool, ApiError> {
+        // A registered customer workspace key means this workspace can contain
+        // end-to-end backups that root-key destruction cannot shred. This flag
+        // survives key-row cleanup so a retry cannot overstate destruction.
+        let has_customer_key = !self.unwrap_secrets || workspace.has_customer_key;
         let due = if self.unwrap_secrets {
             self.kms
                 .destroy_if_due(&workspace.kms_key_ref, now)
@@ -1414,6 +1426,11 @@ impl Gateway {
                 .delete_after
                 .is_some_and(|deadline| now >= deadline)
         };
+        let (terminal_status, terminal_event) = if has_customer_key {
+            ("deleted", "tenant.deleted")
+        } else {
+            ("shredded", "tenant.shredded")
+        };
         if !due {
             return Ok(false);
         }
@@ -1421,13 +1438,16 @@ impl Gateway {
             self.store.delete_secret_material(workspace.id).await?;
         }
         self.store
+            .delete_customer_key_material(workspace.id)
+            .await?;
+        self.store
             .revoke_workspace_credentials(workspace.id, now)
             .await?;
         self.store
-            .append_audit(self.audit(workspace.id, None, "tenant.shredded", Vec::new()))
+            .append_audit(self.audit(workspace.id, None, terminal_event, Vec::new()))
             .await?;
         self.store
-            .set_workspace_status(workspace.id, "shredded")
+            .set_workspace_status(workspace.id, terminal_status)
             .await?;
         self.drop_workspace_keks(workspace.id);
         Ok(true)
@@ -1678,7 +1698,7 @@ impl Gateway {
 
     async fn publish_all(&self, force: bool) -> Result<u32, ApiError> {
         let mut count = 0u32;
-        for status in ["active", "deleting", "shredded"] {
+        for status in ["active", "deleting", "deleted", "shredded"] {
             for workspace in self.store.workspaces_with_status(status).await? {
                 match self.publish_one(workspace.id, force).await {
                     Ok(true) => count += 1,

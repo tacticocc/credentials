@@ -4,13 +4,13 @@
 use std::sync::Arc;
 
 use credentials_crypto::{
-    generate_hybrid_keypair, seal_e2e, DevPolicy, MemoryRootKeys, VersionIds,
+    generate_hybrid_keypair, seal_e2e, seal_to_device, DevPolicy, MemoryRootKeys, VersionIds,
 };
 use credentials_gateway::{
     checkpoint_message, generate_dpop, ApiError, AuditAnchor, AuditRecord, Delivery,
     DeliveryPolicy, DevSigner, E2eSubmission, Gateway, Inbound, InjectRequest, ManualClock,
-    MemoryAnchor, MemoryStore, Now, Outbound, RecordingUpstream, SqlStore, Store, Upstream,
-    DELETION_RETENTION_SECS,
+    MemoryAnchor, MemoryStore, Now, Outbound, RecipientRow, RecordingUpstream, SqlStore, Store,
+    Upstream, DELETION_RETENTION_SECS,
 };
 use uuid::Uuid;
 
@@ -107,14 +107,41 @@ async fn store_e2e(gateway: &Gateway, credential: &str, workspace: Uuid) -> Uuid
         )
         .await
         .unwrap();
+    let device = generate_hybrid_keypair().unwrap();
+    let wrapped = seal_to_device(
+        &device.encapsulation_key,
+        workspace,
+        pair.decapsulation_key(),
+    )
+    .unwrap();
+    gateway
+        .add_recipient(
+            credential,
+            RecipientRow {
+                id: Uuid::now_v7(),
+                workspace_id: workspace,
+                kind: "device".into(),
+                encapsulation_key: Some(device.encapsulation_key),
+                encapsulation: Some(wrapped.encapsulation),
+                prf_salt: None,
+                kdf_params: None,
+                wrap_nonce: wrapped.nonce.to_vec(),
+                wrapped_key: wrapped.ciphertext,
+                revoked_at: None,
+            },
+        )
+        .await
+        .unwrap();
     ids.secret_id
 }
 
-async fn control_plane_delete_cancel_and_shred(store: Arc<dyn Store>) {
+async fn control_plane_delete_cancel_and_finalize(store: Arc<dyn Store>) {
     let clock = Arc::new(ManualClock::new(1_700_000_000));
     let gateway = control_plane(store.clone(), clock.clone());
     let created = gateway.create_workspace().await.unwrap();
     let secret_id = store_e2e(&gateway, &created.credential, created.id).await;
+    assert!(store.workspace_key(created.id).await.is_ok());
+    assert_eq!(store.list_recipients(created.id).await.unwrap().len(), 1);
 
     gateway
         .delete_workspace(&created.credential, created.id)
@@ -138,6 +165,8 @@ async fn control_plane_delete_cancel_and_shred(store: Arc<dyn Store>) {
     assert_eq!(row.status, "active");
     assert_eq!(row.delete_after, None);
     assert!(store.latest_version(secret_id).await.is_ok());
+    assert!(store.workspace_key(created.id).await.is_ok());
+    assert_eq!(store.list_recipients(created.id).await.unwrap().len(), 1);
 
     gateway
         .delete_workspace(&created.credential, created.id)
@@ -152,10 +181,7 @@ async fn control_plane_delete_cancel_and_shred(store: Arc<dyn Store>) {
         .unwrap_err();
     assert_eq!(late.code(), "bad_request");
     assert_eq!(gateway.poll_shreds().await.unwrap(), 1);
-    assert_eq!(
-        store.workspace(created.id).await.unwrap().status,
-        "shredded"
-    );
+    assert_eq!(store.workspace(created.id).await.unwrap().status, "deleted");
     assert_eq!(
         store.latest_version(secret_id).await.unwrap_err().code(),
         "not_found"
@@ -168,22 +194,30 @@ async fn control_plane_delete_cancel_and_shred(store: Arc<dyn Store>) {
             .code(),
         "unauthenticated"
     );
+    assert_eq!(
+        store.workspace_key(created.id).await.unwrap_err().code(),
+        "not_found"
+    );
+    assert!(store.list_recipients(created.id).await.unwrap().is_empty());
     let events = store.audit_for_workspace(created.id).await.unwrap();
     for kind in [
         "tenant.delete.scheduled",
         "tenant.delete.cancelled",
-        "tenant.shredded",
+        "tenant.deleted",
     ] {
         assert!(
             events.iter().any(|event| event.event_type == kind),
             "{kind}"
         );
     }
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "tenant.shredded"));
 }
 
 #[tokio::test]
 async fn control_plane_deletion_works_without_a_root_key() {
-    control_plane_delete_cancel_and_shred(Arc::new(MemoryStore::new())).await;
+    control_plane_delete_cancel_and_finalize(Arc::new(MemoryStore::new())).await;
 }
 
 #[tokio::test]
@@ -195,8 +229,148 @@ async fn control_plane_deletion_works_on_sqlite() {
             .await
             .unwrap(),
     );
-    control_plane_delete_cancel_and_shred(store).await;
+    control_plane_delete_cancel_and_finalize(store).await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn sqlite_migration_0005_requeues_legacy_shredded_e2e_workspace() {
+    use std::str::FromStr;
+
+    let dir = std::env::temp_dir().join(format!("credentials-mig0005-{}", Uuid::now_v7()));
+    let legacy_dir = dir.join("legacy_migrations");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    for (name, sql) in [
+        (
+            "0001_init.sql",
+            include_str!("../migrations/sqlite/0001_init.sql"),
+        ),
+        (
+            "0002_e2e.sql",
+            include_str!("../migrations/sqlite/0002_e2e.sql"),
+        ),
+        (
+            "0003_revocation.sql",
+            include_str!("../migrations/sqlite/0003_revocation.sql"),
+        ),
+        (
+            "0004_deletion_and_replay.sql",
+            include_str!("../migrations/sqlite/0004_deletion_and_replay.sql"),
+        ),
+    ] {
+        std::fs::write(legacy_dir.join(name), sql).unwrap();
+    }
+
+    let db_url = format!("sqlite://{}/dev.sqlite", dir.display());
+    let options = sqlx::sqlite::SqliteConnectOptions::from_str(&db_url)
+        .unwrap()
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    sqlx::migrate::Migrator::new(legacy_dir.as_path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+
+    let ws = Uuid::now_v7();
+    let wk = Uuid::now_v7();
+    let rec = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO workspaces (id, status, kms_key_ref, audit_seq, created_at, shredded_at) \
+         VALUES (?, 'shredded', 'rejected', 0, 100, 200)",
+    )
+    .bind(ws)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workspace_keys (id, workspace_id, encapsulation_key, created_at) \
+         VALUES (?, ?, ?, 100)",
+    )
+    .bind(wk)
+    .bind(ws)
+    .bind(vec![1u8; 32])
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO recovery_recipients (id, workspace_id, kind, wrap_nonce, wrapped_key, created_at) \
+         VALUES (?, ?, 'device', ?, ?, 100)",
+    )
+    .bind(rec)
+    .bind(ws)
+    .bind(vec![2u8; 12])
+    .bind(vec![3u8; 48])
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let store = Arc::new(SqlStore::connect(&db_url).await.unwrap());
+    let migrated = store.workspace(ws).await.unwrap();
+    assert_eq!(migrated.status, "deleting");
+    assert!(migrated.has_customer_key);
+    assert_eq!(migrated.delete_after, Some(0));
+
+    let clock = Arc::new(ManualClock::new(1_700_000_000));
+    let gateway = control_plane(store.clone(), clock);
+    assert_eq!(gateway.poll_shreds().await.unwrap(), 1);
+    assert_eq!(store.workspace(ws).await.unwrap().status, "deleted");
+    assert_eq!(
+        store.workspace_key(ws).await.unwrap_err().code(),
+        "not_found"
+    );
+    assert!(store.list_recipients(ws).await.unwrap().is_empty());
+    let events = store.audit_for_workspace(ws).await.unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "tenant.deleted"));
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "tenant.shredded"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn dev_e2e_deletion_does_not_claim_crypto_shred() {
+    let store = Arc::new(MemoryStore::new());
+    let clock = Arc::new(ManualClock::new(1_700_000_000));
+    let gateway = dev(
+        store.clone(),
+        Arc::new(RecordingUpstream::new()),
+        clock.clone(),
+    );
+    let created = gateway.create_workspace().await.unwrap();
+    store_e2e(&gateway, &created.credential, created.id).await;
+
+    gateway
+        .delete_workspace(&created.credential, created.id)
+        .await
+        .unwrap();
+    assert!(store.workspace_key(created.id).await.is_ok());
+    clock.set(1_700_000_000 + DELETION_RETENTION_SECS + 1);
+    store.set_fail_appends(true);
+    assert_eq!(gateway.poll_shreds().await.unwrap(), 0);
+    let pending = store.workspace(created.id).await.unwrap();
+    assert_eq!(pending.status, "deleting");
+    assert!(pending.has_customer_key);
+    assert_eq!(
+        store.workspace_key(created.id).await.unwrap_err().code(),
+        "not_found"
+    );
+    store.set_fail_appends(false);
+    assert_eq!(gateway.poll_shreds().await.unwrap(), 1);
+    assert_eq!(store.workspace(created.id).await.unwrap().status, "deleted");
+    assert!(store.list_recipients(created.id).await.unwrap().is_empty());
+    let events = store.audit_for_workspace(created.id).await.unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "tenant.deleted"));
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "tenant.shredded"));
 }
 
 #[tokio::test]

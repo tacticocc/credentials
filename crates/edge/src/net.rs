@@ -3,12 +3,13 @@
 /// Timeout for every adapter HTTP request.
 pub(crate) const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// A client with [`HTTP_TIMEOUT`] that does not follow redirects, so a
-/// bearer token is never replayed to another host or over plain http.
+/// A client with [`HTTP_TIMEOUT`] that does not follow redirects or use
+/// ambient proxies, so credentials are sent only to the validated endpoint.
 pub(crate) fn http_client() -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .ok()
 }
