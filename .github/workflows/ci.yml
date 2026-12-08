@@ -12,6 +12,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  image-pins:
+    name: Container image pins
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: python3 scripts/check-image-pins.py
+
   fmt:
     name: fmt
     runs-on: ubuntu-latest
@@ -55,7 +62,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
         env:
           POSTGRES_USER: credentials
           POSTGRES_PASSWORD: credentials
@@ -82,7 +89,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
         env:
           POSTGRES_USER: credentials
           POSTGRES_PASSWORD: credentials
@@ -95,7 +102,7 @@ jobs:
           --health-timeout 5s
           --health-retries 5
       localstack:
-        image: localstack/localstack:3
+        image: localstack/localstack:3@sha256:b279c01f4cfb8f985a482e4014cabc1e2697b9d7a6c8c8db2e40f4d9f93687c7
         env:
           SERVICES: kms
         ports:
@@ -104,8 +111,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Start MinIO and Vault
         run: |
-          docker run -d --name minio -p 9000:9000 -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin cgr.dev/chainguard/minio:latest server /data
-          docker run -d --name vault --cap-add IPC_LOCK -p 8200:8200 -e VAULT_DEV_ROOT_TOKEN_ID=root -e VAULT_DEV_LISTEN_ADDRESS=0.0.0.0:8200 hashicorp/vault:1.18 server -dev
+          docker run -d --name minio -p 9000:9000 -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin cgr.dev/chainguard/minio:latest@sha256:33c0bd052ced5ed23feb802e08c43dc241129ceeccec4182be87fdfb7cccfcf7 server /data
+          docker run -d --name vault --cap-add IPC_LOCK -p 8200:8200 -e VAULT_DEV_ROOT_TOKEN_ID=root -e VAULT_DEV_LISTEN_ADDRESS=0.0.0.0:8200 hashicorp/vault:1.18@sha256:750bb37c1638fa194ab37053a81618c61bb0491ddec6fccac87c07a8e6cd8166 server -dev
       - name: Start Dex
         run: |
           cat > "$RUNNER_TEMP/dex.yaml" << 'EOF'
@@ -129,7 +136,7 @@ jobs:
             username: admin
             userID: 08a8684b-db88-4b73-90a9-3cd1661f5466
           EOF
-          docker run -d --name dex --network host -v "$RUNNER_TEMP/dex.yaml:/etc/dex/config.yaml:ro" dexidp/dex:v2.41.1 dex serve /etc/dex/config.yaml
+          docker run -d --name dex --network host -v "$RUNNER_TEMP/dex.yaml:/etc/dex/config.yaml:ro" dexidp/dex:v2.41.1@sha256:bc7cfce7c17f52864e2bb2a4dc1d2f86a41e3019f6d42e81d92a301fad0c8a1d dex serve /etc/dex/config.yaml
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable

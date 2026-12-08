@@ -2,15 +2,15 @@
 
 use std::fmt;
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::grant::{safe_header_text, GrantDelivery, HttpMethod};
+use crate::grant::{safe_header_text, GrantDelivery, HttpMethod, VerifiedGrant};
 use crate::intent::AuthorizedGrant;
 use crate::json::{handoff_json, sha256_hex};
-use crate::InjectorError;
+use crate::{InjectorError, ReplayCache};
 
 /// Largest upstream response body the injector returns.
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -191,7 +191,8 @@ pub enum Delivered {
     Env(EnvHandoff),
 }
 
-/// Open an independently authorized grant and perform its delivery.
+/// Consume an independently authorized grant, durably claim it, and perform
+/// the delivery it authorises.
 ///
 /// Proxy: the injector sends the one request the grant names, with the secret
 /// in one header, and returns only the upstream status and body. `body` must
@@ -200,19 +201,78 @@ pub enum Delivered {
 ///
 /// Header and env: the plaintext is returned to the caller for a local
 /// hand-off. These are the only paths where plaintext leaves this function.
-/// `body` must be empty for them.
+/// `body` must be empty for them. The claim is recorded before decryption or
+/// transport, so every failure after that point consumes the grant. Callers
+/// must request a new grant instead of retrying an ambiguous delivery.
 pub async fn deliver<T: Transport>(
-    authorized: &AuthorizedGrant<'_>,
+    authorized: AuthorizedGrant,
+    decapsulation_key: &[u8; 32],
+    body: &[u8],
+    transport: &T,
+    replay_cache: &ReplayCache,
+) -> Result<Delivered, InjectorError> {
+    let grant = authorized.into_grant();
+    validate_request(&grant, body)?;
+    claim_grant(&grant, replay_cache, unix_time()?)?;
+    grant.ensure_fresh(unix_time()?)?;
+    perform_delivery(grant, decapsulation_key, body, transport).await
+}
+
+#[cfg(test)]
+pub(crate) async fn deliver_at<T: Transport>(
+    authorized: AuthorizedGrant,
+    decapsulation_key: &[u8; 32],
+    body: &[u8],
+    transport: &T,
+    replay_cache: &ReplayCache,
+    now_unix: u64,
+) -> Result<Delivered, InjectorError> {
+    let grant = authorized.into_grant();
+    validate_request(&grant, body)?;
+    claim_grant(&grant, replay_cache, now_unix)?;
+    grant.ensure_fresh(now_unix)?;
+    perform_delivery(grant, decapsulation_key, body, transport).await
+}
+
+fn unix_time() -> Result<u64, InjectorError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| InjectorError::Clock)
+        .map(|duration| duration.as_secs())
+}
+
+fn validate_request(grant: &VerifiedGrant, body: &[u8]) -> Result<(), InjectorError> {
+    match grant.delivery() {
+        GrantDelivery::Proxy(policy) if sha256_hex(body) != policy.body_sha256 => {
+            return Err(InjectorError::BodyMismatch)
+        }
+        GrantDelivery::Header { .. } | GrantDelivery::Env { .. } if !body.is_empty() => {
+            return Err(InjectorError::Policy)
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn claim_grant(
+    grant: &VerifiedGrant,
+    replay_cache: &ReplayCache,
+    now_unix: u64,
+) -> Result<(), InjectorError> {
+    grant.ensure_fresh(now_unix)?;
+    replay_cache.claim(grant.jti(), grant.expires_at(), now_unix)
+}
+
+async fn perform_delivery<T: Transport>(
+    grant: VerifiedGrant,
     decapsulation_key: &[u8; 32],
     body: &[u8],
     transport: &T,
 ) -> Result<Delivered, InjectorError> {
-    let grant = authorized.grant;
-    match &grant.delivery {
+    // Freshness was checked again immediately before this function. The
+    // durable claim is already synchronized, so every path below is consumed.
+    match grant.delivery() {
         GrantDelivery::Proxy(policy) => {
-            if sha256_hex(body) != policy.body_sha256 {
-                return Err(InjectorError::BodyMismatch);
-            }
             let secret = grant.open(decapsulation_key)?;
             let header_value = format_header(&policy.header_format, &secret)?;
             let outbound = Outbound {
@@ -243,9 +303,6 @@ pub async fn deliver<T: Transport>(
             header_name,
             header_format,
         } => {
-            if !body.is_empty() {
-                return Err(InjectorError::Policy);
-            }
             let secret = grant.open(decapsulation_key)?;
             Ok(Delivered::Header(HeaderHandoff {
                 header_name: header_name.clone(),
@@ -253,9 +310,6 @@ pub async fn deliver<T: Transport>(
             }))
         }
         GrantDelivery::Env { env_name } => {
-            if !body.is_empty() {
-                return Err(InjectorError::Policy);
-            }
             let secret = grant.open(decapsulation_key)?;
             let text = std::str::from_utf8(&secret).map_err(|_| InjectorError::HeaderValue)?;
             if text.contains('\0') {

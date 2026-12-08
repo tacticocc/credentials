@@ -28,9 +28,9 @@ DPoP `htu` is `CREDENTIALS_PUBLIC_URL` plus the request path. Production require
 
 For a `wrap_mode = e2e` row, `POST /v1/inject` returns the ciphertext fields and three more fields. `grant` is base64 of a JSON object. `grant_signature` is base64 of an Ed25519 signature over the prefix `credentials.grant.v1`, a line feed, and the grant bytes. `grant_kid` names the signing key. `GET /v1/keys` returns the public key. Pin that key in the injector.
 
-The grant states the workspace, the secret, the version, the workspace key, the agent, the secret name, and the delivery mode. It states `iat` and `exp`. The lifetime is 60 seconds. It holds the SHA-256 of the ciphertext. A proxy grant also holds the method, the URL, the host, the body hash, the content type, the header name, and the header format.
+The grant states the workspace, the secret, the version, the workspace key, the agent, the secret name, and the delivery mode. It has a random `jti` and states `iat` and `exp`. The lifetime is 60 seconds. It holds the SHA-256 of the ciphertext. A proxy grant also holds the method, the URL, the host, the body hash, the content type, the header name, and the header format.
 
-`credentials-injector deliver` verifies the signature and then requires `--intent` to match before it opens ciphertext. The intent is customer-managed configuration; do not copy or derive it from the grant or another control-plane response. It pins `workspace_id`, the customer-generated `secret_id`, `secret_name`, the delivery mode, and the allowed egress policy. A proxy intent has this shape:
+`credentials-injector deliver` verifies the signature before it reads the grant, then requires `--intent` to match before it claims replay state or opens ciphertext. The intent is customer-managed configuration; do not copy or derive it from the grant or another control-plane response. It pins `workspace_id`, the customer-generated `secret_id`, `secret_name`, the delivery mode, and the allowed egress policy. A proxy intent has this shape:
 
 ```json
 {
@@ -47,7 +47,7 @@ The grant states the workspace, the secret, the version, the workspace key, the 
 
 A proxy intent may also include optional `methods` (array of allowed HTTP methods), `url` (exact bare `https` URL on an allow-listed host), and `content_type` (exact string or `null` to require none) when a workflow wants single-endpoint pinning. For `header`, replace the proxy fields with `header_name` and `header_format`. For `env`, use only `env_name`. Unknown fields are rejected. The request body remains dynamic: the caller supplies `--body`, and the injector checks its SHA-256 against the signed grant before decryption.
 
-The injector rejects an unsigned grant or any grant outside the customer intent. For `proxy` it sends the request itself and writes only the upstream response. It applies the same method list, size limit, timeouts, and secret-in-response check as the gateway. For `header` and `env` it writes `{ "header_name", "value" }` or `{ "env_name", "value" }` to a new file. Those two modes hand the plaintext to the caller.
+Pass one stable private directory as `--state-dir` to every injector process in the trust domain. After verifying the signature and customer intent, the injector rechecks freshness and atomically records the signed `jti` in `--state-dir` before it decrypts or sends, retaining the claim through expiration. It rejects any unsigned, expired, out-of-intent, or previously claimed grant. Any failure after that claim, including an ambiguous transport error, consumes the grant; request a new grant instead of retrying it. For `proxy` the injector sends the request itself and writes only the upstream response. It applies the same method list, size limit, timeouts, and secret-in-response check as the gateway. For `header` and `env` it writes `{ "header_name", "value" }` or `{ "env_name", "value" }` to a new file. Those two modes hand the plaintext to the caller.
 
 ## Routes
 

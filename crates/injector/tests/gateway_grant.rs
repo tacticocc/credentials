@@ -3,7 +3,9 @@
 //! The gateway and the injector each implement the grant format on their own.
 //! This test links both so a change on one side fails here.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use credentials_crypto::{generate_hybrid_keypair, seal_e2e, DevPolicy, VersionIds};
 use credentials_gateway::{
@@ -12,10 +14,9 @@ use credentials_gateway::{
 };
 use credentials_injector::{
     authorize_grant, deliver, parse_delivery_intent, verify_grant, Delivered, DeliveryIntent,
-    InjectorError, Outbound, Transport, UpstreamResponse,
+    InjectorError, Outbound, ReplayCache, Transport, UpstreamResponse,
 };
 
-const NOW: u64 = 1_700_000_000;
 const SECRET: &[u8] = b"sk-cross-crate-canary";
 
 /// Records the one request and answers with a fixed body.
@@ -44,6 +45,8 @@ impl Transport for Recorder {
 }
 
 struct Released {
+    directory: PathBuf,
+    now: u64,
     grant: Vec<u8>,
     control_plane_key: [u8; 32],
     decapsulation_key: [u8; 32],
@@ -51,12 +54,22 @@ struct Released {
     intent: DeliveryIntent,
 }
 
+impl Drop for Released {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
 /// Store one end-to-end secret in a production control plane and inject it.
 async fn release(delivery: Delivery, local_channel: bool) -> Released {
     let dir = std::env::temp_dir().join(format!("credentials-xcrate-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
     let policy = DevPolicy { allow_dev: false };
-    let clock = Arc::new(ManualClock::new(NOW));
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let clock = Arc::new(ManualClock::new(now));
     let gateway = Gateway::control_plane(
         Arc::new(MemoryStore::new()),
         Arc::new(RecordingUpstream::new()),
@@ -179,6 +192,8 @@ async fn release(delivery: Delivery, local_channel: bool) -> Released {
     };
     let intent = parse_delivery_intent(&serde_json::to_vec(&intent).unwrap()).unwrap();
     Released {
+        directory: dir,
+        now,
         grant: released.body,
         control_plane_key,
         decapsulation_key: *pair.decapsulation_key(),
@@ -190,15 +205,17 @@ async fn release(delivery: Delivery, local_channel: bool) -> Released {
 #[tokio::test]
 async fn the_injector_delivers_a_proxy_grant_from_the_control_plane() {
     let released = release(Delivery::Proxy, false).await;
-    let grant = verify_grant(&released.control_plane_key, &released.grant, NOW).unwrap();
-    let authorized = authorize_grant(&grant, &released.intent).unwrap();
+    let grant = verify_grant(&released.control_plane_key, &released.grant, released.now).unwrap();
+    let authorized = authorize_grant(grant, &released.intent).unwrap();
 
     let recorder = Recorder::new(b"upstream-ok");
+    let replay = ReplayCache::new(released.directory.join("replay"));
     let delivered = deliver(
-        &authorized,
+        authorized,
         &released.decapsulation_key,
         &released.body,
         &recorder,
+        &replay,
     )
     .await
     .unwrap();
@@ -228,35 +245,44 @@ async fn the_injector_delivers_a_proxy_grant_from_the_control_plane() {
 #[tokio::test]
 async fn the_injector_refuses_a_changed_body_a_wrong_key_and_a_late_grant() {
     let released = release(Delivery::Proxy, false).await;
-    let grant = verify_grant(&released.control_plane_key, &released.grant, NOW).unwrap();
-    let authorized = authorize_grant(&grant, &released.intent).unwrap();
+    let grant = verify_grant(&released.control_plane_key, &released.grant, released.now).unwrap();
+    let authorized = authorize_grant(grant, &released.intent).unwrap();
 
     let recorder = Recorder::new(b"upstream-ok");
+    let replay = ReplayCache::new(released.directory.join("replay"));
     let changed = deliver(
-        &authorized,
+        authorized,
         &released.decapsulation_key,
         br#"{"model":"y"}"#,
         &recorder,
+        &replay,
     )
     .await;
     assert!(matches!(changed, Err(InjectorError::BodyMismatch)));
     assert!(recorder.seen.lock().unwrap().is_empty());
 
     // A response that echoes the secret never reaches the caller.
+    let grant = verify_grant(&released.control_plane_key, &released.grant, released.now).unwrap();
+    let authorized = authorize_grant(grant, &released.intent).unwrap();
     let echo = Recorder::new(b"you sent Bearer sk-cross-crate-canary");
     let reflected = deliver(
-        &authorized,
+        authorized,
         &released.decapsulation_key,
         &released.body,
         &echo,
+        &replay,
     )
     .await;
     assert!(matches!(reflected, Err(InjectorError::Reflected)));
 
     let other_key = [7u8; 32];
-    assert!(verify_grant(&other_key, &released.grant, NOW).is_err());
+    assert!(verify_grant(&other_key, &released.grant, released.now).is_err());
     assert!(matches!(
-        verify_grant(&released.control_plane_key, &released.grant, NOW + 61),
+        verify_grant(
+            &released.control_plane_key,
+            &released.grant,
+            released.now + 61
+        ),
         Err(InjectorError::Expired)
     ));
 }
@@ -264,12 +290,19 @@ async fn the_injector_refuses_a_changed_body_a_wrong_key_and_a_late_grant() {
 #[tokio::test]
 async fn the_injector_hands_off_an_env_grant_from_the_control_plane() {
     let released = release(Delivery::Env, true).await;
-    let grant = verify_grant(&released.control_plane_key, &released.grant, NOW).unwrap();
-    let authorized = authorize_grant(&grant, &released.intent).unwrap();
+    let grant = verify_grant(&released.control_plane_key, &released.grant, released.now).unwrap();
+    let authorized = authorize_grant(grant, &released.intent).unwrap();
     let recorder = Recorder::new(b"unused");
-    let delivered = deliver(&authorized, &released.decapsulation_key, &[], &recorder)
-        .await
-        .unwrap();
+    let replay = ReplayCache::new(released.directory.join("replay"));
+    let delivered = deliver(
+        authorized,
+        &released.decapsulation_key,
+        &[],
+        &recorder,
+        &replay,
+    )
+    .await
+    .unwrap();
     let Delivered::Env(handoff) = delivered else {
         panic!("an env grant must end in an env hand-off");
     };

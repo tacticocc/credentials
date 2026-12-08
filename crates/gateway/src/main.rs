@@ -10,9 +10,9 @@
 //! no dev audit anchor. That process cannot unwrap secrets.
 //!
 //! Production also requires `CREDENTIALS_PUBLIC_URL` (the https origin DPoP
-//! proofs are bound to) and a Postgres URL that enforces TLS unless
-//! `CREDENTIALS_ALLOW_PLAINTEXT_DB=1`. A non-loopback listener needs an
-//! operator token of at least 16 characters.
+//! proofs are bound to) and authenticated Postgres TLS unless an explicit
+//! private-network database override is set. A non-loopback listener needs
+//! an operator token of at least 16 characters.
 //!
 //! Workspace creation on this listener is unauthenticated so a local process
 //! can bootstrap. Do not expose the port beyond loopback.
@@ -95,7 +95,7 @@ async fn main() {
                 tracing::error!(error = %err, "audit checkpoint failed");
             }
             if let Err(err) = poller.poll_shreds().await {
-                tracing::error!(error = %err, "shred poller failed");
+                tracing::error!(error = %err, "deletion poller failed");
             }
             if let Err(err) = poller.resume_rewrap_jobs().await {
                 tracing::error!(error = %err, "rewrap job failed");
@@ -125,18 +125,26 @@ async fn main() {
     }
 
     let require_hybrid = match std::env::var("TLS_REQUIRE_HYBRID") {
-        Ok(value) => matches!(value.as_str(), "1" | "true" | "TRUE"),
-        Err(_) => !policy.allow_dev,
-    };
-    let cert_path = std::env::var("CREDENTIALS_TLS_CERT").ok();
-    let key_path = std::env::var("CREDENTIALS_TLS_KEY").ok();
-    if require_hybrid && (cert_path.is_none() || key_path.is_none()) {
-        eprintln!("TLS_REQUIRE_HYBRID is on. Set CREDENTIALS_TLS_CERT and CREDENTIALS_TLS_KEY");
-        std::process::exit(1);
+        Ok(value) => parse_tls_require_hybrid(Some(&value), policy.allow_dev),
+        Err(std::env::VarError::NotPresent) => parse_tls_require_hybrid(None, policy.allow_dev),
+        Err(std::env::VarError::NotUnicode(_)) => Err("TLS_REQUIRE_HYBRID must be valid Unicode"),
     }
-    let tls = cert_path.is_some() && key_path.is_some();
-    let login = oidc_login(addr, tls, public_url.as_deref());
-    if let (Some(cert_path), Some(key_path)) = (cert_path, key_path) {
+    .unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(1);
+    });
+    let configured_tls = tls_paths(
+        std::env::var("CREDENTIALS_TLS_CERT").ok(),
+        std::env::var("CREDENTIALS_TLS_KEY").ok(),
+        policy.allow_dev,
+        require_hybrid,
+    )
+    .unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(1);
+    });
+    let login = oidc_login(addr, configured_tls.is_some(), public_url.as_deref());
+    if let Some((cert_path, key_path)) = configured_tls {
         let certs = match load_certs(&cert_path) {
             Ok(certs) => certs,
             Err(err) => {
@@ -188,6 +196,36 @@ async fn main() {
     if let Err(err) = serve_with(gateway, addr, operator_token).await {
         eprintln!("server: {err}");
         std::process::exit(1);
+    }
+}
+
+fn parse_tls_require_hybrid(value: Option<&str>, allow_dev: bool) -> Result<bool, &'static str> {
+    match value {
+        None => Ok(!allow_dev),
+        Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
+        Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
+        Some(_) => Err("TLS_REQUIRE_HYBRID must be 1, 0, true, or false"),
+    }
+}
+
+fn tls_paths(
+    cert_path: Option<String>,
+    key_path: Option<String>,
+    allow_dev: bool,
+    require_hybrid: bool,
+) -> Result<Option<(String, String)>, &'static str> {
+    match (cert_path, key_path) {
+        (Some(cert_path), Some(key_path)) => Ok(Some((cert_path, key_path))),
+        (None, None) if !allow_dev => {
+            Err("CREDENTIALS_TLS_CERT and CREDENTIALS_TLS_KEY are required in production")
+        }
+        (None, None) if require_hybrid => Err(
+            "CREDENTIALS_TLS_CERT and CREDENTIALS_TLS_KEY are required when TLS_REQUIRE_HYBRID is on",
+        ),
+        (None, None) => Ok(None),
+        _ => Err("CREDENTIALS_TLS_CERT and CREDENTIALS_TLS_KEY must be set together"),
     }
 }
 
@@ -377,15 +415,12 @@ async fn build_production(policy: DevPolicy) -> Gateway {
         eprintln!("CREDENTIALS_DATABASE_URL is required in production");
         std::process::exit(1);
     };
-    if is_postgres_url(&database_url)
-        && !SqlStore::postgres_url_enforces_tls(&database_url)
-        && std::env::var("CREDENTIALS_ALLOW_PLAINTEXT_DB").as_deref() != Ok("1")
-    {
-        eprintln!(
-            "CREDENTIALS_DATABASE_URL does not enforce TLS (set sslmode=require, verify-ca or \
-             verify-full). Ciphertext, audit rows and tokens would cross the network in clear. \
-             Set CREDENTIALS_ALLOW_PLAINTEXT_DB=1 only for a database on a private host network"
-        );
+    if let Err(err) = check_postgres_tls(
+        &database_url,
+        std::env::var("CREDENTIALS_ALLOW_UNVERIFIED_DB").as_deref() == Ok("1"),
+        std::env::var("CREDENTIALS_ALLOW_PLAINTEXT_DB").as_deref() == Ok("1"),
+    ) {
+        eprintln!("{err}");
         std::process::exit(1);
     }
     let signer = match DevSigner::load_production(std::path::Path::new(&signer_path), policy) {
@@ -416,6 +451,34 @@ async fn build_production(policy: DevPolicy) -> Gateway {
             std::process::exit(1);
         }
     }
+}
+
+fn check_postgres_tls(
+    database_url: &str,
+    allow_unverified: bool,
+    allow_plaintext: bool,
+) -> Result<(), &'static str> {
+    if !is_postgres_url(database_url) || SqlStore::postgres_url_authenticates_peer(database_url) {
+        return Ok(());
+    }
+    if SqlStore::postgres_url_enforces_tls(database_url) {
+        if allow_unverified || allow_plaintext {
+            return Ok(());
+        }
+        return Err(
+            "CREDENTIALS_DATABASE_URL does not authenticate the configured database host \
+             (sslmode=require and verify-ca are insufficient; set sslmode=verify-full). \
+             Set CREDENTIALS_ALLOW_UNVERIFIED_DB=1 only for a database on a private host network",
+        );
+    }
+    if allow_plaintext {
+        return Ok(());
+    }
+    Err(
+        "CREDENTIALS_DATABASE_URL does not enforce TLS (set sslmode=verify-full). \
+         Ciphertext, audit rows and tokens would cross the network in clear. Set \
+         CREDENTIALS_ALLOW_PLAINTEXT_DB=1 only for a database on a private host network",
+    )
 }
 
 async fn connect_store(database_url: &str) -> Arc<SqlStore> {
@@ -486,5 +549,65 @@ mod tests {
         assert!(is_postgres_url("postgres://u:p@db/x"));
         assert!(is_postgres_url("postgresql://u:p@db/x"));
         assert!(!is_postgres_url("sqlite://file.db"));
+    }
+
+    #[test]
+    fn production_postgres_tls_requires_verify_full_unless_overridden() {
+        assert!(check_postgres_tls("sqlite://file.db", false, false).is_ok());
+        assert!(
+            check_postgres_tls("postgres://u:p@db/x?sslmode=verify-full", false, false).is_ok()
+        );
+        for unverified in [
+            "postgres://u:p@db/x?sslmode=require",
+            "postgres://u:p@db/x?sslmode=verify-ca",
+        ] {
+            assert!(check_postgres_tls(unverified, false, false).is_err());
+            assert!(check_postgres_tls(unverified, true, false).is_ok());
+            assert!(check_postgres_tls(unverified, false, true).is_ok());
+        }
+        for plaintext in [
+            "postgres://u:p@db/x",
+            "postgres://u:p@db/x?sslmode=disable",
+            "postgres://u:p@db/x?sslmode=prefer",
+        ] {
+            assert!(check_postgres_tls(plaintext, false, false).is_err());
+            assert!(check_postgres_tls(plaintext, true, false).is_err());
+            assert!(check_postgres_tls(plaintext, false, true).is_ok());
+        }
+    }
+
+    #[test]
+    fn tls_hybrid_flag_accepts_only_known_boolean_values() {
+        assert_eq!(parse_tls_require_hybrid(None, false), Ok(true));
+        assert_eq!(parse_tls_require_hybrid(None, true), Ok(false));
+        assert_eq!(parse_tls_require_hybrid(Some("true"), false), Ok(true));
+        assert_eq!(parse_tls_require_hybrid(Some("FALSE"), false), Ok(false));
+        assert_eq!(parse_tls_require_hybrid(Some("1"), false), Ok(true));
+        assert_eq!(parse_tls_require_hybrid(Some("0"), false), Ok(false));
+        assert!(parse_tls_require_hybrid(Some("yes"), false).is_err());
+        assert!(parse_tls_require_hybrid(Some(" true"), false).is_err());
+    }
+
+    #[test]
+    fn production_requires_tls_independently_of_hybrid_kex() {
+        assert!(tls_paths(None, None, false, false).is_err());
+        assert!(tls_paths(Some("cert.pem".into()), None, false, false).is_err());
+        assert!(tls_paths(None, Some("key.pem".into()), false, false).is_err());
+        assert_eq!(
+            tls_paths(
+                Some("cert.pem".into()),
+                Some("key.pem".into()),
+                false,
+                false
+            ),
+            Ok(Some(("cert.pem".into(), "key.pem".into())))
+        );
+    }
+
+    #[test]
+    fn development_can_listen_without_tls_when_hybrid_kex_is_off() {
+        assert_eq!(tls_paths(None, None, true, false), Ok(None));
+        assert!(tls_paths(None, None, true, true).is_err());
+        assert!(tls_paths(Some("cert.pem".into()), None, true, false).is_err());
     }
 }

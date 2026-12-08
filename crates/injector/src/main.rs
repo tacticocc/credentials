@@ -14,14 +14,15 @@ use base64::Engine;
 use credentials_crypto::E2E_ENCAPSULATION_KEY_LEN;
 use credentials_injector::{
     authorize_grant, deliver, grant_from_inject_response, import_dotenv, parse_delivery_intent,
-    submission_json, verify_grant, Delivered, ReqwestTransport, SubmissionPolicy,
+    submission_json, verify_grant, Delivered, ReplayCache, ReqwestTransport, SubmissionPolicy,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const USAGE: &str = "usage:
   credentials-injector deliver --key <decapsulation-key-file> --control-plane-key <file>
-      --grant <file> --intent <customer-intent-file> [--body <file>] --out <file>
+      --grant <file> --intent <customer-intent-file> [--body <file>]
+      --state-dir <private-directory> --out <file>
   credentials-injector import-dotenv --env-file <file> --encapsulation-key <file>
       --workspace-id <uuid> --workspace-key-id <uuid> [--prefix <prefix>]
       [--host <host>]... [--header-name <name>] [--header-format <format>]
@@ -131,6 +132,7 @@ async fn run_deliver(mut args: Args) -> Result<(), Failure> {
     let grant_path = args.required("--grant")?;
     let intent_path = args.required("--intent")?;
     let body_path = args.optional("--body")?;
+    let state_path = args.required("--state-dir")?;
     let out_path = args.required("--out")?;
     args.finish()?;
 
@@ -149,17 +151,18 @@ async fn run_deliver(mut args: Args) -> Result<(), Failure> {
     let intent = parse_delivery_intent(&intent)
         .map_err(|err| failed("checking the customer intent", err))?;
     let authorized =
-        authorize_grant(&verified, &intent).map_err(|err| failed("authorizing the grant", err))?;
+        authorize_grant(verified, &intent).map_err(|err| failed("authorizing the grant", err))?;
     let body = match body_path {
         Some(path) => std::fs::read(&path).map_err(|err| failed("reading the body", err))?,
         None => Vec::new(),
     };
     let key = read_decapsulation_key(&key_path)?;
     let transport = ReqwestTransport::new().map_err(|err| failed("building the client", err))?;
+    let replay_cache = ReplayCache::new(state_path);
 
     // Create the output first so a refused path does not cost an upstream call.
     let mut out = create_private(&out_path).map_err(|err| failed("creating the output", err))?;
-    let delivered = match deliver(&authorized, &key, &body, &transport).await {
+    let delivered = match deliver(authorized, &key, &body, &transport, &replay_cache).await {
         Ok(delivered) => delivered,
         Err(err) => {
             drop(out);

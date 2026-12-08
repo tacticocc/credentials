@@ -109,8 +109,11 @@ pub struct WorkspaceRow {
     pub kms_key_ref: String,
     pub credential_hash: [u8; 32],
     pub audit_seq: u64,
-    /// Unix seconds after which a `deleting` workspace is shredded. `None`
-    /// while the workspace is active.
+    /// Stays true after customer key rows are deleted so retries never
+    /// misreport an end-to-end workspace as cryptographically shredded.
+    pub has_customer_key: bool,
+    /// Unix seconds after which a `deleting` workspace reaches its terminal
+    /// `shredded` or `deleted` state. `None` while the workspace is active.
     pub delete_after: Option<u64>,
 }
 
@@ -267,8 +270,19 @@ pub trait Store: Send + Sync {
         at: u64,
     ) -> Result<(), ApiError>;
     async fn delete_secret_material(&self, workspace_id: Uuid) -> Result<(), ApiError>;
+    /// Remove server-held end-to-end key metadata and recovery wraps. The
+    /// durable workspace marker remains so a retry cannot claim crypto-shred.
+    async fn delete_customer_key_material(&self, workspace_id: Uuid) -> Result<(), ApiError>;
     async fn workspaces_with_status(&self, status: &str) -> Result<Vec<WorkspaceRow>, ApiError>;
     async fn audit_tip(&self, workspace_id: Uuid) -> Result<Option<(u64, [u8; 32])>, ApiError>;
+    /// Return the anchored event and every following event in sequence order.
+    /// Implementations must read the complete window in one snapshot or
+    /// critical section so a writer cannot swap histories during validation.
+    async fn audit_window_from(
+        &self,
+        workspace_id: Uuid,
+        anchored_seq: u64,
+    ) -> Result<Vec<AuditRecord>, ApiError>;
     async fn insert_checkpoint(&self, row: CheckpointRow) -> Result<(), ApiError>;
     async fn latest_checkpoint(
         &self,
@@ -789,6 +803,17 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    async fn delete_customer_key_material(&self, workspace_id: Uuid) -> Result<(), ApiError> {
+        let mut state = lock(&self.inner);
+        state
+            .workspace_keys
+            .retain(|_, key| key.workspace_id != workspace_id);
+        state
+            .recipients
+            .retain(|_, recipient| recipient.workspace_id != workspace_id);
+        Ok(())
+    }
+
     async fn workspaces_with_status(&self, status: &str) -> Result<Vec<WorkspaceRow>, ApiError> {
         Ok(lock(&self.inner)
             .workspaces
@@ -808,6 +833,19 @@ impl Store for MemoryStore {
         }
         let hash = state.tips.get(&workspace_id).copied().unwrap_or([0u8; 32]);
         Ok(Some((workspace.audit_seq, hash)))
+    }
+
+    async fn audit_window_from(
+        &self,
+        workspace_id: Uuid,
+        anchored_seq: u64,
+    ) -> Result<Vec<AuditRecord>, ApiError> {
+        Ok(lock(&self.inner)
+            .audits
+            .iter()
+            .filter(|event| event.workspace_id == workspace_id && event.seq >= anchored_seq)
+            .cloned()
+            .collect())
     }
 
     async fn insert_checkpoint(&self, row: CheckpointRow) -> Result<(), ApiError> {
@@ -857,6 +895,9 @@ impl Store for MemoryStore {
             return Err(ApiError::BadRequest);
         }
         self.write_checked(|state| {
+            if !state.workspaces.contains_key(&row.workspace_id) {
+                return Err(ApiError::NotFound);
+            }
             if state
                 .workspace_keys
                 .values()
@@ -864,6 +905,11 @@ impl Store for MemoryStore {
             {
                 return Err(ApiError::BadRequest);
             }
+            state
+                .workspaces
+                .get_mut(&row.workspace_id)
+                .expect("workspace checked")
+                .has_customer_key = true;
             state.workspace_keys.insert(row.id, row);
             Ok(())
         })
@@ -1053,6 +1099,54 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), "bad_request");
+    }
+
+    #[tokio::test]
+    async fn audit_window_starts_at_the_anchor() {
+        let store = MemoryStore::new();
+        let workspace_id = Uuid::now_v7();
+        lock(&store.inner).workspaces.insert(
+            workspace_id,
+            WorkspaceRow {
+                id: workspace_id,
+                status: "active".into(),
+                kms_key_ref: "memory".into(),
+                credential_hash: [0; 32],
+                audit_seq: 0,
+                delete_after: None,
+                has_customer_key: false,
+            },
+        );
+        let first = store
+            .append_audit(AuditDraft {
+                workspace_id,
+                agent_id: None,
+                event_type: "workspace.created".into(),
+                occurred_at_nanos: 1,
+                fields: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let second = store
+            .append_audit(AuditDraft {
+                workspace_id,
+                agent_id: None,
+                event_type: "secret.created".into(),
+                occurred_at_nanos: 2,
+                fields: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        let window = store
+            .audit_window_from(workspace_id, first.seq)
+            .await
+            .unwrap();
+        assert_eq!(window.len(), 2);
+        assert_eq!(window[0].seq, first.seq);
+        assert_eq!(window[0].hash, first.hash);
+        assert_eq!(window[1].seq, second.seq);
+        assert_eq!(window[1].hash, second.hash);
     }
 
     fn dummy_version(mode: WrapMode) -> VersionRow {

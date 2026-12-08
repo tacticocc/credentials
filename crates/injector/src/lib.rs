@@ -14,6 +14,7 @@ mod error;
 mod grant;
 mod intent;
 mod json;
+mod replay;
 #[cfg(test)]
 mod tests;
 
@@ -34,3 +35,4 @@ pub use intent::{
     authorize_grant, parse_delivery_intent, AuthorizedGrant, ContentTypeRule, DeliveryIntent,
     ExpectedDelivery, ProxyIntent,
 };
+pub use replay::ReplayCache;

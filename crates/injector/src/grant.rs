@@ -105,27 +105,76 @@ pub enum GrantDelivery {
 
 /// A grant whose signature, ids, lifetime, ciphertext hash, and delivery
 /// fields were checked. Only [`verify_grant`] builds one.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct VerifiedGrant {
-    pub iss: String,
-    pub kid: String,
-    pub ids: VersionIds,
-    pub workspace_key_id: Uuid,
-    pub agent_id: Option<Uuid>,
-    pub secret_name: String,
-    pub iat: u64,
-    pub exp: u64,
-    pub delivery: GrantDelivery,
+    iss: String,
+    kid: String,
+    jti: Uuid,
+    ids: VersionIds,
+    workspace_key_id: Uuid,
+    agent_id: Option<Uuid>,
+    secret_name: String,
+    iat: u64,
+    exp: u64,
+    delivery: GrantDelivery,
     sealed: E2eSealed,
 }
 
 impl VerifiedGrant {
+    pub fn iss(&self) -> &str {
+        &self.iss
+    }
+
+    pub fn kid(&self) -> &str {
+        &self.kid
+    }
+
+    pub fn jti(&self) -> Uuid {
+        self.jti
+    }
+
+    pub fn ids(&self) -> VersionIds {
+        self.ids
+    }
+
+    pub fn workspace_key_id(&self) -> Uuid {
+        self.workspace_key_id
+    }
+
+    pub fn agent_id(&self) -> Option<Uuid> {
+        self.agent_id
+    }
+
+    pub fn secret_name(&self) -> &str {
+        &self.secret_name
+    }
+
+    pub fn issued_at(&self) -> u64 {
+        self.iat
+    }
+
+    pub fn expires_at(&self) -> u64 {
+        self.exp
+    }
+
+    pub fn delivery(&self) -> &GrantDelivery {
+        &self.delivery
+    }
+
     /// Decrypt the payload. Callers outside this crate use [`crate::deliver`].
     pub(crate) fn open(
         &self,
         decapsulation_key: &[u8; 32],
     ) -> Result<Zeroizing<Vec<u8>>, InjectorError> {
         open_e2e(decapsulation_key, &self.sealed, self.ids).map_err(|_| InjectorError::Open)
+    }
+
+    pub(crate) fn ensure_fresh(&self, now_unix: u64) -> Result<(), InjectorError> {
+        if grant_is_fresh(self.iat, self.exp, now_unix) {
+            Ok(())
+        } else {
+            Err(InjectorError::Expired)
+        }
     }
 }
 
@@ -183,6 +232,7 @@ pub fn verify_grant(
     if iss.is_empty() || kid != grant_kid {
         return Err(InjectorError::Policy);
     }
+    let jti = uuid_field(&auth, "jti")?;
 
     let ids = VersionIds {
         workspace_id: uuid_field(&outer, "workspace_id")?,
@@ -206,12 +256,7 @@ pub fn verify_grant(
 
     let iat = u64_field(&auth, "iat")?;
     let exp = u64_field(&auth, "exp")?;
-    let lifetime = exp.checked_sub(iat).ok_or(InjectorError::Expired)?;
-    if lifetime == 0
-        || lifetime > MAX_GRANT_LIFETIME_SECS
-        || iat > now_unix.saturating_add(MAX_CLOCK_SKEW_SECS)
-        || now_unix >= exp
-    {
+    if !grant_is_fresh(iat, exp, now_unix) {
         return Err(InjectorError::Expired);
     }
 
@@ -247,6 +292,7 @@ pub fn verify_grant(
     Ok(VerifiedGrant {
         iss: iss.to_owned(),
         kid: kid.to_owned(),
+        jti,
         ids,
         workspace_key_id,
         agent_id,
@@ -255,6 +301,15 @@ pub fn verify_grant(
         exp,
         delivery,
         sealed,
+    })
+}
+
+fn grant_is_fresh(iat: u64, exp: u64, now_unix: u64) -> bool {
+    exp.checked_sub(iat).is_some_and(|lifetime| {
+        lifetime > 0
+            && lifetime <= MAX_GRANT_LIFETIME_SECS
+            && iat <= now_unix.saturating_add(MAX_CLOCK_SKEW_SECS)
+            && now_unix < exp
     })
 }
 

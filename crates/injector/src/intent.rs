@@ -74,8 +74,18 @@ pub struct DeliveryIntent {
 /// A verified grant that also matches customer-controlled delivery intent.
 /// Only [`authorize_grant`] can construct this type.
 #[derive(Debug)]
-pub struct AuthorizedGrant<'grant> {
-    pub(crate) grant: &'grant VerifiedGrant,
+pub struct AuthorizedGrant {
+    grant: VerifiedGrant,
+}
+
+impl AuthorizedGrant {
+    pub fn grant(&self) -> &VerifiedGrant {
+        &self.grant
+    }
+
+    pub(crate) fn into_grant(self) -> VerifiedGrant {
+        self.grant
+    }
 }
 
 /// Parse a strict version-one customer delivery intent.
@@ -277,14 +287,15 @@ fn public_hostname(host: &str) -> bool {
 /// egress-controlling field pinned by the customer. The proxy body remains
 /// dynamic, and is checked against the grant by [`crate::deliver`] before
 /// decryption.
-pub fn authorize_grant<'grant>(
-    grant: &'grant VerifiedGrant,
+pub fn authorize_grant(
+    grant: VerifiedGrant,
     intent: &DeliveryIntent,
-) -> Result<AuthorizedGrant<'grant>, InjectorError> {
-    let identity_matches = grant.ids.workspace_id == intent.workspace_id
-        && grant.ids.secret_id == intent.secret_id
-        && grant.secret_name == intent.secret_name;
-    let delivery_matches = match (&grant.delivery, &intent.delivery) {
+) -> Result<AuthorizedGrant, InjectorError> {
+    let ids = grant.ids();
+    let identity_matches = ids.workspace_id == intent.workspace_id
+        && ids.secret_id == intent.secret_id
+        && grant.secret_name() == intent.secret_name;
+    let delivery_matches = match (grant.delivery(), &intent.delivery) {
         (GrantDelivery::Proxy(granted), ExpectedDelivery::Proxy(expected)) => {
             let host_allowed = expected
                 .hosts
