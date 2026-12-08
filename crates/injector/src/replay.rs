@@ -1,6 +1,6 @@
 //! Durable, atomic claims for single-use grants.
 
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::{DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
@@ -81,7 +81,9 @@ impl ReplayCache {
                 continue;
             };
             let is_directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            if is_directory && expires_at <= now_unix {
+            if is_directory
+                && expires_at.saturating_add(crate::grant::MAX_CLOCK_SKEW_SECS) <= now_unix
+            {
                 let _ = std::fs::remove_dir_all(entry.path());
             }
         }
@@ -99,8 +101,8 @@ fn create_private_directory(path: &Path) -> Result<(), InjectorError> {
     builder
         .create(path)
         .map_err(|_| InjectorError::ReplayState)?;
-    let metadata = std::fs::metadata(path).map_err(|_| InjectorError::ReplayState)?;
-    if !metadata.is_dir() {
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| InjectorError::ReplayState)?;
+    if !metadata.file_type().is_dir() {
         return Err(InjectorError::ReplayState);
     }
     #[cfg(unix)]
@@ -115,7 +117,7 @@ fn create_private_directory(path: &Path) -> Result<(), InjectorError> {
 
 #[cfg(unix)]
 fn sync_directory(path: &Path) -> Result<(), InjectorError> {
-    File::open(path)
+    std::fs::File::open(path)
         .and_then(|directory| directory.sync_all())
         .map_err(|_| InjectorError::ReplayState)
 }

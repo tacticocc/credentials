@@ -215,6 +215,7 @@ pub async fn deliver<T: Transport>(
     perform_delivery(grant, decapsulation_key, body, transport).await
 }
 
+#[cfg(test)]
 pub(crate) async fn deliver_at<T: Transport>(
     grant: VerifiedGrant,
     decapsulation_key: &[u8; 32],

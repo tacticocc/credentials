@@ -258,15 +258,9 @@ async fn the_injector_hands_off_an_env_grant_from_the_control_plane() {
     let grant = verify_grant(&released.control_plane_key, &released.grant, released.now).unwrap();
     let recorder = Recorder::new(b"unused");
     let replay = ReplayCache::new(released.directory.join("replay"));
-    let delivered = deliver(
-        grant,
-        &released.decapsulation_key,
-        &[],
-        &recorder,
-        &replay,
-    )
-    .await
-    .unwrap();
+    let delivered = deliver(grant, &released.decapsulation_key, &[], &recorder, &replay)
+        .await
+        .unwrap();
     let Delivered::Env(handoff) = delivered else {
         panic!("an env grant must end in an env hand-off");
     };

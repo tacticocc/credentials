@@ -185,11 +185,8 @@ impl Transport for Recorder {
 struct FailingTransport;
 
 impl Transport for FailingTransport {
-    fn send(
-        &self,
-        _request: Outbound,
-    ) -> impl Future<Output = Result<UpstreamResponse, InjectorError>> + Send {
-        async { Err(InjectorError::Transport) }
+    async fn send(&self, _request: Outbound) -> Result<UpstreamResponse, InjectorError> {
+        Err(InjectorError::Transport)
     }
 }
 
@@ -423,18 +420,91 @@ async fn a_transport_failure_remains_consumed() {
     assert_eq!(err, InjectorError::Transport);
 
     let recorder = Recorder::default();
-    let err = deliver_at(
-        second,
-        fixture.key(),
+    let err = deliver_at(second, fixture.key(), BODY, &recorder, replay.cache(), NOW)
+        .await
+        .unwrap_err();
+    assert_eq!(err, InjectorError::Replay);
+    assert_eq!(recorder.calls(), 0);
+}
+
+#[tokio::test]
+async fn expired_replay_buckets_are_retained_through_clock_skew_window() {
+    let first = Fixture::new();
+    let first_bytes = first.grant();
+    let first_grant = verify_grant(&first.public(), &first_bytes, NOW).unwrap();
+    let exp = first_grant.expires_at();
+    let replay = TestReplayCache::new();
+    let recorder = Recorder::replying(b"ok");
+
+    deliver_at(
+        first_grant,
+        first.key(),
         BODY,
         &recorder,
         replay.cache(),
         NOW,
     )
     .await
-    .unwrap_err();
-    assert_eq!(err, InjectorError::Replay);
+    .unwrap();
+    let bucket = replay.path().join(exp.to_string());
+    assert!(bucket.is_dir());
+
+    // A claim at exp + 10 (inside MAX_CLOCK_SKEW_SECS) must not prune the bucket.
+    let mut second = Fixture::new();
+    let during_skew = exp + 10;
+    second.auth["iat"] = json!(during_skew);
+    second.auth["exp"] = json!(during_skew + 60);
+    let second_grant = verify_grant(&second.public(), &second.grant(), during_skew).unwrap();
+    deliver_at(
+        second_grant,
+        second.key(),
+        BODY,
+        &recorder,
+        replay.cache(),
+        during_skew,
+    )
+    .await
+    .unwrap();
+    assert!(bucket.is_dir());
+
+    // Once past exp + MAX_CLOCK_SKEW_SECS, the expired bucket is pruned.
+    let mut third = Fixture::new();
+    let after_skew = exp + crate::MAX_CLOCK_SKEW_SECS;
+    third.auth["iat"] = json!(after_skew);
+    third.auth["exp"] = json!(after_skew + 60);
+    let third_grant = verify_grant(&third.public(), &third.grant(), after_skew).unwrap();
+    deliver_at(
+        third_grant,
+        third.key(),
+        BODY,
+        &recorder,
+        replay.cache(),
+        after_skew,
+    )
+    .await
+    .unwrap();
+    assert!(!bucket.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_state_dir_is_rejected() {
+    let fixture = Fixture::new();
+    let grant = fixture.verify().unwrap();
+    let base = std::env::temp_dir().join(format!("credentials-replay-sym-{}", Uuid::now_v7()));
+    let target = base.join("real");
+    let link = base.join("link");
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let cache = ReplayCache::new(&link);
+    let recorder = Recorder::default();
+    let err = deliver_at(grant, fixture.key(), BODY, &recorder, &cache, NOW)
+        .await
+        .unwrap_err();
+    assert_eq!(err, InjectorError::ReplayState);
     assert_eq!(recorder.calls(), 0);
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
