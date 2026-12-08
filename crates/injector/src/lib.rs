@@ -31,6 +31,6 @@ pub use grant::{
     VerifiedGrant, GRANT_SIGNING_PREFIX, MAX_CLOCK_SKEW_SECS, MAX_GRANT_LIFETIME_SECS,
 };
 pub use intent::{
-    authorize_grant, parse_delivery_intent, AuthorizedGrant, DeliveryIntent, ExpectedDelivery,
-    ProxyIntent,
+    authorize_grant, parse_delivery_intent, AuthorizedGrant, ContentTypeRule, DeliveryIntent,
+    ExpectedDelivery, ProxyIntent,
 };

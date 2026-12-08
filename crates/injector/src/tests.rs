@@ -133,15 +133,9 @@ impl Fixture {
         });
         match self.auth["delivery"].as_str().unwrap() {
             "proxy" => {
-                for field in [
-                    "method",
-                    "url",
-                    "content_type",
-                    "header_name",
-                    "header_format",
-                ] {
-                    intent[field] = self.auth[field].clone();
-                }
+                intent["hosts"] = json!([self.auth["host"].clone()]);
+                intent["header_name"] = self.auth["header_name"].clone();
+                intent["header_format"] = self.auth["header_format"].clone();
             }
             "header" => {
                 intent["header_name"] = self.auth["header_name"].clone();
@@ -386,16 +380,10 @@ fn customer_intent_rejects_signer_forged_egress_before_decryption() {
         fixture.auth["url"] = json!("https://attacker.example/collect");
     });
     assert_intent_mismatch(Fixture::new(), |fixture| {
-        fixture.auth["method"] = json!("PUT");
-    });
-    assert_intent_mismatch(Fixture::new(), |fixture| {
         fixture.auth["header_name"] = json!("X-Api-Key");
     });
     assert_intent_mismatch(Fixture::new(), |fixture| {
         fixture.auth["header_format"] = json!("Token {value}");
-    });
-    assert_intent_mismatch(Fixture::new(), |fixture| {
-        fixture.auth["content_type"] = json!("text/plain");
     });
     assert_intent_mismatch(Fixture::new(), |fixture| {
         let forged_id = Uuid::now_v7().to_string();
@@ -409,6 +397,43 @@ fn customer_intent_rejects_signer_forged_egress_before_decryption() {
         fixture.auth["delivery"] = json!("env");
         fixture.auth["env_name"] = json!("OPENAI_API_KEY");
     });
+}
+
+#[test]
+fn customer_proxy_intent_allows_dynamic_paths_on_allowlisted_host_and_enforces_optional_pins() {
+    let mut fixture = Fixture::new();
+    let host_intent = fixture.intent();
+
+    // Dynamic path, method, and content_type on the allow-listed host are accepted.
+    fixture.auth["method"] = json!("GET");
+    fixture.auth["url"] = json!("https://api.openai.com/v1/models?limit=10");
+    fixture.auth["content_type"] = Value::Null;
+    let grant = fixture.verify().unwrap();
+    assert!(authorize_grant(&grant, &host_intent).is_ok());
+
+    // Optional pins tighten method, exact URL, and content_type when supplied.
+    let mut pinned_json = fixture.intent_json();
+    pinned_json["methods"] = json!(["POST"]);
+    pinned_json["url"] = json!("https://api.openai.com/v1/chat/completions");
+    pinned_json["content_type"] = json!("application/json");
+    let pinned = parse_delivery_intent(&serde_json::to_vec(&pinned_json).unwrap()).unwrap();
+    assert_eq!(
+        authorize_grant(&grant, &pinned).unwrap_err(),
+        InjectorError::IntentMismatch
+    );
+
+    fixture.auth["method"] = json!("POST");
+    fixture.auth["url"] = json!("https://api.openai.com/v1/chat/completions");
+    fixture.auth["content_type"] = json!("application/json");
+    let matching_grant = fixture.verify().unwrap();
+    assert!(authorize_grant(&matching_grant, &pinned).is_ok());
+
+    fixture.auth["content_type"] = json!("text/plain");
+    let wrong_ct = fixture.verify().unwrap();
+    assert_eq!(
+        authorize_grant(&wrong_ct, &pinned).unwrap_err(),
+        InjectorError::IntentMismatch
+    );
 }
 
 #[test]
@@ -431,10 +456,26 @@ fn customer_intent_requires_an_exact_valid_schema() {
         InjectorError::Intent
     );
 
-    let mut unsafe_url = valid;
+    for bad_host in ["127.0.0.1", "localhost", "db.internal", "169.254.169.254"] {
+        let mut internal = valid.clone();
+        internal["hosts"] = json!([bad_host]);
+        assert_eq!(
+            parse_delivery_intent(&serde_json::to_vec(&internal).unwrap()).unwrap_err(),
+            InjectorError::Intent
+        );
+    }
+
+    let mut unsafe_url = valid.clone();
     unsafe_url["url"] = json!("https://api.openai.com:443/v1");
     assert_eq!(
         parse_delivery_intent(&serde_json::to_vec(&unsafe_url).unwrap()).unwrap_err(),
+        InjectorError::Intent
+    );
+
+    let mut mismatched_url = valid;
+    mismatched_url["url"] = json!("https://other.example/v1");
+    assert_eq!(
+        parse_delivery_intent(&serde_json::to_vec(&mismatched_url).unwrap()).unwrap_err(),
         InjectorError::Intent
     );
 }
@@ -477,14 +518,9 @@ async fn a_body_that_does_not_match_the_hash_is_rejected() {
     let grant = fixture.verify().unwrap();
     let authorized = fixture.authorize(&grant);
     let recorder = Recorder::default();
-    let err = deliver(
-        &authorized,
-        fixture.key(),
-        b"{\"model\":\"y\"}",
-        &recorder,
-    )
-    .await
-    .unwrap_err();
+    let err = deliver(&authorized, fixture.key(), b"{\"model\":\"y\"}", &recorder)
+        .await
+        .unwrap_err();
     assert_eq!(err, InjectorError::BodyMismatch);
     assert!(recorder.seen().is_none());
 }

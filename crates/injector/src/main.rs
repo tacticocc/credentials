@@ -144,12 +144,12 @@ async fn run_deliver(mut args: Args) -> Result<(), Failure> {
         .as_secs();
     let verified = verify_grant(&control_plane_key, &grant, now)
         .map_err(|err| failed("verifying the grant", err))?;
-    let intent = std::fs::read(&intent_path)
-        .map_err(|err| failed("reading the customer intent", err))?;
+    let intent =
+        std::fs::read(&intent_path).map_err(|err| failed("reading the customer intent", err))?;
     let intent = parse_delivery_intent(&intent)
         .map_err(|err| failed("checking the customer intent", err))?;
-    let authorized = authorize_grant(&verified, &intent)
-        .map_err(|err| failed("authorizing the grant", err))?;
+    let authorized =
+        authorize_grant(&verified, &intent).map_err(|err| failed("authorizing the grant", err))?;
     let body = match body_path {
         Some(path) => std::fs::read(&path).map_err(|err| failed("reading the body", err))?,
         None => Vec::new(),
