@@ -13,7 +13,8 @@ use uuid::Uuid;
 use crate::deliver::deliver_at;
 use crate::json::{b64_decode, b64_encode, sha256_hex};
 use crate::{
-    grant_from_inject_response, verify_grant, Delivered, GrantDelivery, InjectorError, Outbound,
+    authorize_grant, grant_from_inject_response, parse_delivery_intent, verify_grant,
+    AuthorizedGrant, Delivered, DeliveryIntent, GrantDelivery, InjectorError, Outbound,
     ReplayCache, Transport, UpstreamResponse, VerifiedGrant, GRANT_SIGNING_PREFIX,
     MAX_RESPONSE_BYTES,
 };
@@ -126,6 +127,48 @@ impl Fixture {
     fn verify(&self) -> Result<VerifiedGrant, InjectorError> {
         verify_grant(&self.public(), &self.grant(), NOW)
     }
+
+    fn intent_json(&self) -> Value {
+        let mut intent = json!({
+            "v": 1,
+            "workspace_id": self.auth["workspace_id"].clone(),
+            "secret_id": self.auth["secret_id"].clone(),
+            "secret_name": self.auth["secret_name"].clone(),
+            "delivery": self.auth["delivery"].clone(),
+        });
+        match self.auth["delivery"].as_str().unwrap() {
+            "proxy" => {
+                intent["hosts"] = json!([self.auth["host"].clone()]);
+                intent["header_name"] = self.auth["header_name"].clone();
+                intent["header_format"] = self.auth["header_format"].clone();
+            }
+            "header" => {
+                intent["header_name"] = self.auth["header_name"].clone();
+                intent["header_format"] = self.auth["header_format"].clone();
+            }
+            "env" => intent["env_name"] = self.auth["env_name"].clone(),
+            _ => panic!("fixture has an unsupported delivery"),
+        }
+        intent
+    }
+
+    fn intent(&self) -> DeliveryIntent {
+        parse_delivery_intent(&serde_json::to_vec(&self.intent_json()).unwrap()).unwrap()
+    }
+
+    fn authorize(&self, grant: VerifiedGrant) -> AuthorizedGrant {
+        authorize_grant(grant, &self.intent()).unwrap()
+    }
+}
+
+fn assert_intent_mismatch(mut fixture: Fixture, mutate: impl FnOnce(&mut Fixture)) {
+    let customer_intent = fixture.intent();
+    mutate(&mut fixture);
+    let signer_authorized = fixture.verify().unwrap();
+    assert_eq!(
+        authorize_grant(signer_authorized, &customer_intent).unwrap_err(),
+        InjectorError::IntentMismatch
+    );
 }
 
 #[derive(Default)]
@@ -223,12 +266,20 @@ impl Drop for TestReplayCache {
 async fn proxy_sends_one_header_and_returns_only_the_upstream_body() {
     let fixture = Fixture::new();
     let grant = fixture.verify().unwrap();
-    assert_eq!(grant.secret_name(), "prod/openai/api_key");
+    let authorized = fixture.authorize(grant);
+    assert_eq!(authorized.grant().secret_name(), "prod/openai/api_key");
     let recorder = Recorder::replying(b"upstream-ok");
     let replay = TestReplayCache::new();
-    let delivered = deliver_at(grant, fixture.key(), BODY, &recorder, replay.cache(), NOW)
-        .await
-        .unwrap();
+    let delivered = deliver_at(
+        authorized,
+        fixture.key(),
+        BODY,
+        &recorder,
+        replay.cache(),
+        NOW,
+    )
+    .await
+    .unwrap();
     let Delivered::Proxy(response) = delivered else {
         panic!("expected proxy");
     };
@@ -247,9 +298,10 @@ async fn proxy_sends_one_header_and_returns_only_the_upstream_body() {
 async fn a_grant_opens_only_with_the_customer_key() {
     let fixture = Fixture::new();
     let grant = fixture.verify().unwrap();
+    let authorized = fixture.authorize(grant);
     let recorder = Recorder::default();
     let replay = TestReplayCache::new();
-    let err = deliver_at(grant, &[9u8; 32], BODY, &recorder, replay.cache(), NOW)
+    let err = deliver_at(authorized, &[9u8; 32], BODY, &recorder, replay.cache(), NOW)
         .await
         .unwrap_err();
     assert_eq!(err, InjectorError::Open);
@@ -360,8 +412,8 @@ fn a_signed_grant_id_is_required() {
 async fn a_grant_is_claimed_once_across_cache_instances() {
     let fixture = Fixture::new();
     let bytes = fixture.grant();
-    let first = verify_grant(&fixture.public(), &bytes, NOW).unwrap();
-    let second = verify_grant(&fixture.public(), &bytes, NOW).unwrap();
+    let first = fixture.authorize(verify_grant(&fixture.public(), &bytes, NOW).unwrap());
+    let second = fixture.authorize(verify_grant(&fixture.public(), &bytes, NOW).unwrap());
     let replay = TestReplayCache::new();
     let recorder = Recorder::replying(b"ok");
 
@@ -380,7 +432,7 @@ async fn a_grant_is_claimed_once_across_cache_instances() {
 #[tokio::test]
 async fn delivery_rechecks_expiration_before_claiming() {
     let fixture = Fixture::new();
-    let grant = fixture.verify().unwrap();
+    let grant = fixture.authorize(fixture.verify().unwrap());
     let replay = TestReplayCache::new();
     let recorder = Recorder::default();
 
@@ -403,8 +455,8 @@ async fn delivery_rechecks_expiration_before_claiming() {
 async fn a_transport_failure_remains_consumed() {
     let fixture = Fixture::new();
     let bytes = fixture.grant();
-    let first = verify_grant(&fixture.public(), &bytes, NOW).unwrap();
-    let second = verify_grant(&fixture.public(), &bytes, NOW).unwrap();
+    let first = fixture.authorize(verify_grant(&fixture.public(), &bytes, NOW).unwrap());
+    let second = fixture.authorize(verify_grant(&fixture.public(), &bytes, NOW).unwrap());
     let replay = TestReplayCache::new();
 
     let err = deliver_at(
@@ -433,11 +485,12 @@ async fn expired_replay_buckets_are_retained_through_clock_skew_window() {
     let first_bytes = first.grant();
     let first_grant = verify_grant(&first.public(), &first_bytes, NOW).unwrap();
     let exp = first_grant.expires_at();
+    let first_authorized = first.authorize(first_grant);
     let replay = TestReplayCache::new();
     let recorder = Recorder::replying(b"ok");
 
     deliver_at(
-        first_grant,
+        first_authorized,
         first.key(),
         BODY,
         &recorder,
@@ -454,7 +507,8 @@ async fn expired_replay_buckets_are_retained_through_clock_skew_window() {
     let during_skew = exp + 10;
     second.auth["iat"] = json!(during_skew);
     second.auth["exp"] = json!(during_skew + 60);
-    let second_grant = verify_grant(&second.public(), &second.grant(), during_skew).unwrap();
+    let second_grant =
+        second.authorize(verify_grant(&second.public(), &second.grant(), during_skew).unwrap());
     deliver_at(
         second_grant,
         second.key(),
@@ -472,7 +526,8 @@ async fn expired_replay_buckets_are_retained_through_clock_skew_window() {
     let after_skew = exp + crate::MAX_CLOCK_SKEW_SECS;
     third.auth["iat"] = json!(after_skew);
     third.auth["exp"] = json!(after_skew + 60);
-    let third_grant = verify_grant(&third.public(), &third.grant(), after_skew).unwrap();
+    let third_grant =
+        third.authorize(verify_grant(&third.public(), &third.grant(), after_skew).unwrap());
     deliver_at(
         third_grant,
         third.key(),
@@ -490,7 +545,7 @@ async fn expired_replay_buckets_are_retained_through_clock_skew_window() {
 #[tokio::test]
 async fn symlink_state_dir_is_rejected() {
     let fixture = Fixture::new();
-    let grant = fixture.verify().unwrap();
+    let grant = fixture.authorize(fixture.verify().unwrap());
     let base = std::env::temp_dir().join(format!("credentials-replay-sym-{}", Uuid::now_v7()));
     let target = base.join("real");
     let link = base.join("link");
@@ -542,6 +597,141 @@ fn ids_version_and_ciphertext_hash_must_match() {
 }
 
 #[test]
+fn customer_intent_rejects_signer_forged_egress_before_decryption() {
+    assert_intent_mismatch(Fixture::new(), |fixture| {
+        fixture.auth["host"] = json!("attacker.example");
+        fixture.auth["url"] = json!("https://attacker.example/collect");
+    });
+    assert_intent_mismatch(Fixture::new(), |fixture| {
+        fixture.auth["header_name"] = json!("X-Api-Key");
+    });
+    assert_intent_mismatch(Fixture::new(), |fixture| {
+        fixture.auth["header_format"] = json!("Token {value}");
+    });
+    assert_intent_mismatch(Fixture::new(), |fixture| {
+        let forged_id = Uuid::now_v7().to_string();
+        fixture.auth["secret_id"] = json!(forged_id);
+        fixture.outer["secret_id"] = fixture.auth["secret_id"].clone();
+    });
+    assert_intent_mismatch(Fixture::new(), |fixture| {
+        fixture.auth["secret_name"] = json!("prod/other/api_key");
+    });
+    assert_intent_mismatch(Fixture::new(), |fixture| {
+        fixture.auth["delivery"] = json!("env");
+        fixture.auth["env_name"] = json!("OPENAI_API_KEY");
+    });
+}
+
+#[test]
+fn customer_proxy_intent_allows_dynamic_paths_on_allowlisted_host_and_enforces_optional_pins() {
+    let mut fixture = Fixture::new();
+    let host_intent = fixture.intent();
+
+    // Dynamic path, method, and content_type on the allow-listed host are accepted.
+    fixture.auth["method"] = json!("GET");
+    fixture.auth["url"] = json!("https://api.openai.com/v1/models?limit=10");
+    fixture.auth["content_type"] = Value::Null;
+    let grant = fixture.verify().unwrap();
+    assert!(authorize_grant(grant, &host_intent).is_ok());
+
+    // Optional pins tighten method, exact URL, and content_type when supplied.
+    let mut pinned_json = fixture.intent_json();
+    pinned_json["methods"] = json!(["POST"]);
+    pinned_json["url"] = json!("https://api.openai.com/v1/chat/completions");
+    pinned_json["content_type"] = json!("application/json");
+    let pinned = parse_delivery_intent(&serde_json::to_vec(&pinned_json).unwrap()).unwrap();
+    let unpinned_grant = fixture.verify().unwrap();
+    assert_eq!(
+        authorize_grant(unpinned_grant, &pinned).unwrap_err(),
+        InjectorError::IntentMismatch
+    );
+
+    fixture.auth["method"] = json!("POST");
+    fixture.auth["url"] = json!("https://api.openai.com/v1/chat/completions");
+    fixture.auth["content_type"] = json!("application/json");
+    let matching_grant = fixture.verify().unwrap();
+    assert!(authorize_grant(matching_grant, &pinned).is_ok());
+
+    fixture.auth["content_type"] = json!("text/plain");
+    let wrong_ct = fixture.verify().unwrap();
+    assert_eq!(
+        authorize_grant(wrong_ct, &pinned).unwrap_err(),
+        InjectorError::IntentMismatch
+    );
+}
+
+#[tokio::test]
+async fn intent_mismatch_does_not_consume_replay_cache_or_open_secret() {
+    let fixture = Fixture::new();
+    let bytes = fixture.grant();
+    let mut wrong_intent_json = fixture.intent_json();
+    wrong_intent_json["hosts"] = json!(["other.example"]);
+    let wrong_intent =
+        parse_delivery_intent(&serde_json::to_vec(&wrong_intent_json).unwrap()).unwrap();
+
+    let first = verify_grant(&fixture.public(), &bytes, NOW).unwrap();
+    assert_eq!(
+        authorize_grant(first, &wrong_intent).unwrap_err(),
+        InjectorError::IntentMismatch
+    );
+
+    // Because authorization fails before deliver(), replay state is untouched
+    // and the same grant can still be delivered under the matching intent.
+    let replay = TestReplayCache::new();
+    assert!(!replay.path().exists());
+    let recorder = Recorder::replying(b"ok");
+    let second = fixture.authorize(verify_grant(&fixture.public(), &bytes, NOW).unwrap());
+    deliver_at(second, fixture.key(), BODY, &recorder, replay.cache(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(recorder.calls(), 1);
+}
+
+#[test]
+fn customer_intent_requires_an_exact_valid_schema() {
+    let fixture = Fixture::new();
+    let valid = fixture.intent_json();
+    assert!(parse_delivery_intent(&serde_json::to_vec(&valid).unwrap()).is_ok());
+
+    let mut extra = valid.clone();
+    extra["grant"] = json!("control-plane supplied");
+    assert_eq!(
+        parse_delivery_intent(&serde_json::to_vec(&extra).unwrap()).unwrap_err(),
+        InjectorError::Intent
+    );
+
+    let mut missing = valid.clone();
+    missing.as_object_mut().unwrap().remove("secret_id");
+    assert_eq!(
+        parse_delivery_intent(&serde_json::to_vec(&missing).unwrap()).unwrap_err(),
+        InjectorError::Intent
+    );
+
+    for bad_host in ["127.0.0.1", "localhost", "db.internal", "169.254.169.254"] {
+        let mut internal = valid.clone();
+        internal["hosts"] = json!([bad_host]);
+        assert_eq!(
+            parse_delivery_intent(&serde_json::to_vec(&internal).unwrap()).unwrap_err(),
+            InjectorError::Intent
+        );
+    }
+
+    let mut unsafe_url = valid.clone();
+    unsafe_url["url"] = json!("https://api.openai.com:443/v1");
+    assert_eq!(
+        parse_delivery_intent(&serde_json::to_vec(&unsafe_url).unwrap()).unwrap_err(),
+        InjectorError::Intent
+    );
+
+    let mut mismatched_url = valid;
+    mismatched_url["url"] = json!("https://other.example/v1");
+    assert_eq!(
+        parse_delivery_intent(&serde_json::to_vec(&mismatched_url).unwrap()).unwrap_err(),
+        InjectorError::Intent
+    );
+}
+
+#[test]
 fn only_the_six_methods_are_allowed() {
     for method in ["TRACE", "CONNECT", "OPTIONS", "get", ""] {
         let mut fixture = Fixture::new();
@@ -577,10 +767,11 @@ fn header_names_and_formats_are_checked() {
 async fn a_body_that_does_not_match_the_hash_is_rejected() {
     let fixture = Fixture::new();
     let grant = fixture.verify().unwrap();
+    let authorized = fixture.authorize(grant);
     let recorder = Recorder::default();
     let replay = TestReplayCache::new();
     let err = deliver_at(
-        grant,
+        authorized,
         fixture.key(),
         b"{\"model\":\"y\"}",
         &recorder,
@@ -601,11 +792,19 @@ async fn an_empty_body_hashes_the_empty_string() {
         json!("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     fixture.auth["content_type"] = Value::Null;
     let grant = fixture.verify().unwrap();
+    let authorized = fixture.authorize(grant);
     let recorder = Recorder::replying(b"ok");
     let replay = TestReplayCache::new();
-    deliver_at(grant, fixture.key(), b"", &recorder, replay.cache(), NOW)
-        .await
-        .unwrap();
+    deliver_at(
+        authorized,
+        fixture.key(),
+        b"",
+        &recorder,
+        replay.cache(),
+        NOW,
+    )
+    .await
+    .unwrap();
     let seen = recorder.seen().unwrap();
     assert_eq!(seen.method, "GET");
     assert_eq!(seen.content_type, None);
@@ -618,12 +817,19 @@ async fn a_response_that_reflects_the_secret_is_withheld() {
         b"{\"auth\":\"Bearer sk-injector\"}".to_vec(),
     ] {
         let fixture = Fixture::new();
-        let grant = fixture.verify().unwrap();
+        let authorized = fixture.authorize(fixture.verify().unwrap());
         let recorder = Recorder::replying(&body);
         let replay = TestReplayCache::new();
-        let err = deliver_at(grant, fixture.key(), BODY, &recorder, replay.cache(), NOW)
-            .await
-            .unwrap_err();
+        let err = deliver_at(
+            authorized,
+            fixture.key(),
+            BODY,
+            &recorder,
+            replay.cache(),
+            NOW,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err, InjectorError::Reflected);
     }
 }
@@ -631,24 +837,38 @@ async fn a_response_that_reflects_the_secret_is_withheld() {
 #[tokio::test]
 async fn an_oversized_response_is_rejected() {
     let fixture = Fixture::new();
-    let grant = fixture.verify().unwrap();
+    let authorized = fixture.authorize(fixture.verify().unwrap());
     let recorder = Recorder::replying(&vec![b'a'; MAX_RESPONSE_BYTES + 1]);
     let replay = TestReplayCache::new();
-    let err = deliver_at(grant, fixture.key(), BODY, &recorder, replay.cache(), NOW)
-        .await
-        .unwrap_err();
+    let err = deliver_at(
+        authorized,
+        fixture.key(),
+        BODY,
+        &recorder,
+        replay.cache(),
+        NOW,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err, InjectorError::ResponseTooLarge);
 }
 
 #[tokio::test]
 async fn a_secret_with_a_line_break_never_reaches_a_header() {
     let fixture = Fixture::with_secret(b"sk-1\r\nX-Evil: 1");
-    let grant = fixture.verify().unwrap();
+    let authorized = fixture.authorize(fixture.verify().unwrap());
     let recorder = Recorder::default();
     let replay = TestReplayCache::new();
-    let err = deliver_at(grant, fixture.key(), BODY, &recorder, replay.cache(), NOW)
-        .await
-        .unwrap_err();
+    let err = deliver_at(
+        authorized,
+        fixture.key(),
+        BODY,
+        &recorder,
+        replay.cache(),
+        NOW,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err, InjectorError::HeaderValue);
     assert!(recorder.seen().is_none());
 }
@@ -656,15 +876,23 @@ async fn a_secret_with_a_line_break_never_reaches_a_header() {
 #[tokio::test]
 async fn header_delivery_hands_off_the_formatted_header() {
     let fixture = Fixture::new().header();
-    let grant = fixture.verify().unwrap();
-    assert!(matches!(grant.delivery(), GrantDelivery::Header { .. }));
+    let authorized = fixture.authorize(fixture.verify().unwrap());
+    assert!(matches!(
+        authorized.grant().delivery(),
+        GrantDelivery::Header { .. }
+    ));
     let recorder = Recorder::default();
     let replay = TestReplayCache::new();
-    let Delivered::Header(handoff) =
-        deliver_at(grant, fixture.key(), b"", &recorder, replay.cache(), NOW)
-            .await
-            .unwrap()
-    else {
+    let Delivered::Header(handoff) = deliver_at(
+        authorized,
+        fixture.key(),
+        b"",
+        &recorder,
+        replay.cache(),
+        NOW,
+    )
+    .await
+    .unwrap() else {
         panic!("expected header");
     };
     assert_eq!(handoff.header_name, "Authorization");
@@ -675,25 +903,37 @@ async fn header_delivery_hands_off_the_formatted_header() {
     assert!(recorder.seen().is_none());
 
     let refused = Fixture::new().header();
-    let grant = refused.verify().unwrap();
+    let authorized = refused.authorize(refused.verify().unwrap());
     let replay = TestReplayCache::new();
-    let err = deliver_at(grant, refused.key(), b"x", &recorder, replay.cache(), NOW)
-        .await
-        .unwrap_err();
+    let err = deliver_at(
+        authorized,
+        refused.key(),
+        b"x",
+        &recorder,
+        replay.cache(),
+        NOW,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err, InjectorError::Policy);
 }
 
 #[tokio::test]
 async fn env_delivery_hands_off_the_variable() {
     let fixture = Fixture::new().env();
-    let grant = fixture.verify().unwrap();
+    let authorized = fixture.authorize(fixture.verify().unwrap());
     let recorder = Recorder::default();
     let replay = TestReplayCache::new();
-    let Delivered::Env(handoff) =
-        deliver_at(grant, fixture.key(), b"", &recorder, replay.cache(), NOW)
-            .await
-            .unwrap()
-    else {
+    let Delivered::Env(handoff) = deliver_at(
+        authorized,
+        fixture.key(),
+        b"",
+        &recorder,
+        replay.cache(),
+        NOW,
+    )
+    .await
+    .unwrap() else {
         panic!("expected env");
     };
     assert_eq!(handoff.env_name, "OPENAI_API_KEY");

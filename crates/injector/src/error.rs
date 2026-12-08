@@ -20,6 +20,10 @@ pub enum InjectorError {
     Clock,
     /// The ids, ciphertext hash, or delivery fields do not match.
     Policy,
+    /// The customer-managed delivery intent is malformed.
+    Intent,
+    /// The grant selects a secret or delivery outside customer intent.
+    IntentMismatch,
     /// The proxy method is not one of the allowed methods.
     Method,
     /// The proxy URL is not a bare `https` URL for the granted host.
@@ -55,6 +59,8 @@ impl fmt::Display for InjectorError {
             Self::ReplayState => "the durable grant state is unavailable",
             Self::Clock => "the system clock is before 1970",
             Self::Policy => "the grant does not match its policy",
+            Self::Intent => "the customer delivery intent is malformed",
+            Self::IntentMismatch => "the grant does not match customer delivery intent",
             Self::Method => "the grant method is not allowed",
             Self::Url => "the grant url is not allowed",
             Self::BodyMismatch => "the request body does not match the grant",

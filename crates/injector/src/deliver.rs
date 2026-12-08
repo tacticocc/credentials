@@ -8,6 +8,7 @@ use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::grant::{safe_header_text, GrantDelivery, HttpMethod, VerifiedGrant};
+use crate::intent::AuthorizedGrant;
 use crate::json::{handoff_json, sha256_hex};
 use crate::{InjectorError, ReplayCache};
 
@@ -190,7 +191,8 @@ pub enum Delivered {
     Env(EnvHandoff),
 }
 
-/// Consume a grant, durably claim it, and perform the delivery it authorises.
+/// Consume an independently authorized grant, durably claim it, and perform
+/// the delivery it authorises.
 ///
 /// Proxy: the injector sends the one request the grant names, with the secret
 /// in one header, and returns only the upstream status and body. `body` must
@@ -203,12 +205,13 @@ pub enum Delivered {
 /// transport, so every failure after that point consumes the grant. Callers
 /// must request a new grant instead of retrying an ambiguous delivery.
 pub async fn deliver<T: Transport>(
-    grant: VerifiedGrant,
+    authorized: AuthorizedGrant,
     decapsulation_key: &[u8; 32],
     body: &[u8],
     transport: &T,
     replay_cache: &ReplayCache,
 ) -> Result<Delivered, InjectorError> {
+    let grant = authorized.into_grant();
     validate_request(&grant, body)?;
     claim_grant(&grant, replay_cache, unix_time()?)?;
     grant.ensure_fresh(unix_time()?)?;
@@ -217,13 +220,14 @@ pub async fn deliver<T: Transport>(
 
 #[cfg(test)]
 pub(crate) async fn deliver_at<T: Transport>(
-    grant: VerifiedGrant,
+    authorized: AuthorizedGrant,
     decapsulation_key: &[u8; 32],
     body: &[u8],
     transport: &T,
     replay_cache: &ReplayCache,
     now_unix: u64,
 ) -> Result<Delivered, InjectorError> {
+    let grant = authorized.into_grant();
     validate_request(&grant, body)?;
     claim_grant(&grant, replay_cache, now_unix)?;
     grant.ensure_fresh(now_unix)?;

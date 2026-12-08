@@ -13,8 +13,8 @@ use credentials_gateway::{
     ManualClock, MemoryAnchor, MemoryStore, Now, RecordingUpstream,
 };
 use credentials_injector::{
-    deliver, verify_grant, Delivered, InjectorError, Outbound, ReplayCache, Transport,
-    UpstreamResponse,
+    authorize_grant, deliver, parse_delivery_intent, verify_grant, Delivered, DeliveryIntent,
+    InjectorError, Outbound, ReplayCache, Transport, UpstreamResponse,
 };
 
 const SECRET: &[u8] = b"sk-cross-crate-canary";
@@ -51,6 +51,7 @@ struct Released {
     control_plane_key: [u8; 32],
     decapsulation_key: [u8; 32],
     body: Vec<u8>,
+    intent: DeliveryIntent,
 }
 
 impl Drop for Released {
@@ -160,6 +161,36 @@ async fn release(delivery: Delivery, local_channel: bool) -> Released {
         .await
         .unwrap();
     let (_, control_plane_key) = gateway.signing_key();
+    let intent = match delivery {
+        Delivery::Proxy => serde_json::json!({
+            "v": 1,
+            "workspace_id": ids.workspace_id.to_string(),
+            "secret_id": ids.secret_id.to_string(),
+            "secret_name": "prod/openai/api_key",
+            "delivery": "proxy",
+            "hosts": ["api.openai.com"],
+            "header_name": "Authorization",
+            "header_format": "Bearer {value}",
+        }),
+        Delivery::Header => serde_json::json!({
+            "v": 1,
+            "workspace_id": ids.workspace_id.to_string(),
+            "secret_id": ids.secret_id.to_string(),
+            "secret_name": "prod/openai/api_key",
+            "delivery": "header",
+            "header_name": "Authorization",
+            "header_format": "Bearer {value}",
+        }),
+        Delivery::Env => serde_json::json!({
+            "v": 1,
+            "workspace_id": ids.workspace_id.to_string(),
+            "secret_id": ids.secret_id.to_string(),
+            "secret_name": "prod/openai/api_key",
+            "delivery": "env",
+            "env_name": "OPENAI_API_KEY",
+        }),
+    };
+    let intent = parse_delivery_intent(&serde_json::to_vec(&intent).unwrap()).unwrap();
     Released {
         directory: dir,
         now,
@@ -167,6 +198,7 @@ async fn release(delivery: Delivery, local_channel: bool) -> Released {
         control_plane_key,
         decapsulation_key: *pair.decapsulation_key(),
         body,
+        intent,
     }
 }
 
@@ -174,11 +206,12 @@ async fn release(delivery: Delivery, local_channel: bool) -> Released {
 async fn the_injector_delivers_a_proxy_grant_from_the_control_plane() {
     let released = release(Delivery::Proxy, false).await;
     let grant = verify_grant(&released.control_plane_key, &released.grant, released.now).unwrap();
+    let authorized = authorize_grant(grant, &released.intent).unwrap();
 
     let recorder = Recorder::new(b"upstream-ok");
     let replay = ReplayCache::new(released.directory.join("replay"));
     let delivered = deliver(
-        grant,
+        authorized,
         &released.decapsulation_key,
         &released.body,
         &recorder,
@@ -213,11 +246,12 @@ async fn the_injector_delivers_a_proxy_grant_from_the_control_plane() {
 async fn the_injector_refuses_a_changed_body_a_wrong_key_and_a_late_grant() {
     let released = release(Delivery::Proxy, false).await;
     let grant = verify_grant(&released.control_plane_key, &released.grant, released.now).unwrap();
+    let authorized = authorize_grant(grant, &released.intent).unwrap();
 
     let recorder = Recorder::new(b"upstream-ok");
     let replay = ReplayCache::new(released.directory.join("replay"));
     let changed = deliver(
-        grant,
+        authorized,
         &released.decapsulation_key,
         br#"{"model":"y"}"#,
         &recorder,
@@ -229,9 +263,10 @@ async fn the_injector_refuses_a_changed_body_a_wrong_key_and_a_late_grant() {
 
     // A response that echoes the secret never reaches the caller.
     let grant = verify_grant(&released.control_plane_key, &released.grant, released.now).unwrap();
+    let authorized = authorize_grant(grant, &released.intent).unwrap();
     let echo = Recorder::new(b"you sent Bearer sk-cross-crate-canary");
     let reflected = deliver(
-        grant,
+        authorized,
         &released.decapsulation_key,
         &released.body,
         &echo,
@@ -256,11 +291,18 @@ async fn the_injector_refuses_a_changed_body_a_wrong_key_and_a_late_grant() {
 async fn the_injector_hands_off_an_env_grant_from_the_control_plane() {
     let released = release(Delivery::Env, true).await;
     let grant = verify_grant(&released.control_plane_key, &released.grant, released.now).unwrap();
+    let authorized = authorize_grant(grant, &released.intent).unwrap();
     let recorder = Recorder::new(b"unused");
     let replay = ReplayCache::new(released.directory.join("replay"));
-    let delivered = deliver(grant, &released.decapsulation_key, &[], &recorder, &replay)
-        .await
-        .unwrap();
+    let delivered = deliver(
+        authorized,
+        &released.decapsulation_key,
+        &[],
+        &recorder,
+        &replay,
+    )
+    .await
+    .unwrap();
     let Delivered::Env(handoff) = delivered else {
         panic!("an env grant must end in an env hand-off");
     };
