@@ -326,11 +326,8 @@ impl SqlStore {
     /// True when every `sslmode` in a Postgres URL is `verify-full`, which
     /// verifies both the certificate chain and the configured hostname.
     pub fn postgres_url_authenticates_peer(url: &str) -> bool {
-        postgres_ssl_modes(url).is_some_and(|modes| {
-            modes
-                .iter()
-                .all(|mode| mode == AUTHENTICATED_TLS_SSLMODE)
-        })
+        postgres_ssl_modes(url)
+            .is_some_and(|modes| modes.iter().all(|mode| mode == AUTHENTICATED_TLS_SSLMODE))
     }
 
     pub fn engine_name(&self) -> &'static str {
@@ -1700,9 +1697,7 @@ mod tests {
             "postgres://u@db/app?sslmode=verify-full&sslmode=require"
         ));
         assert!(!authenticate("postgres://u@db/app"));
-        assert!(!authenticate(
-            "sqlite://dev.sqlite?sslmode=verify-full"
-        ));
+        assert!(!authenticate("sqlite://dev.sqlite?sslmode=verify-full"));
     }
 
     #[test]

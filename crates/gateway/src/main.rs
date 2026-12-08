@@ -377,26 +377,13 @@ async fn build_production(policy: DevPolicy) -> Gateway {
         eprintln!("CREDENTIALS_DATABASE_URL is required in production");
         std::process::exit(1);
     };
-    if is_postgres_url(&database_url)
-        && !SqlStore::postgres_url_authenticates_peer(&database_url)
-    {
-        if SqlStore::postgres_url_enforces_tls(&database_url) {
-            if std::env::var("CREDENTIALS_ALLOW_UNVERIFIED_DB").as_deref() != Ok("1") {
-                eprintln!(
-                    "CREDENTIALS_DATABASE_URL does not authenticate the configured database host \
-                     (sslmode=require and verify-ca are insufficient; set sslmode=verify-full). \
-                     Set CREDENTIALS_ALLOW_UNVERIFIED_DB=1 only for a database on a private host network"
-                );
-                std::process::exit(1);
-            }
-        } else if std::env::var("CREDENTIALS_ALLOW_PLAINTEXT_DB").as_deref() != Ok("1") {
-            eprintln!(
-                "CREDENTIALS_DATABASE_URL does not enforce TLS (set sslmode=verify-full). \
-                 Ciphertext, audit rows and tokens would cross the network in clear. Set \
-                 CREDENTIALS_ALLOW_PLAINTEXT_DB=1 only for a database on a private host network"
-            );
-            std::process::exit(1);
-        }
+    if let Err(err) = check_postgres_tls(
+        &database_url,
+        std::env::var("CREDENTIALS_ALLOW_UNVERIFIED_DB").as_deref() == Ok("1"),
+        std::env::var("CREDENTIALS_ALLOW_PLAINTEXT_DB").as_deref() == Ok("1"),
+    ) {
+        eprintln!("{err}");
+        std::process::exit(1);
     }
     let signer = match DevSigner::load_production(std::path::Path::new(&signer_path), policy) {
         Ok(signer) => signer,
@@ -426,6 +413,34 @@ async fn build_production(policy: DevPolicy) -> Gateway {
             std::process::exit(1);
         }
     }
+}
+
+fn check_postgres_tls(
+    database_url: &str,
+    allow_unverified: bool,
+    allow_plaintext: bool,
+) -> Result<(), &'static str> {
+    if !is_postgres_url(database_url) || SqlStore::postgres_url_authenticates_peer(database_url) {
+        return Ok(());
+    }
+    if SqlStore::postgres_url_enforces_tls(database_url) {
+        if allow_unverified || allow_plaintext {
+            return Ok(());
+        }
+        return Err(
+            "CREDENTIALS_DATABASE_URL does not authenticate the configured database host \
+             (sslmode=require and verify-ca are insufficient; set sslmode=verify-full). \
+             Set CREDENTIALS_ALLOW_UNVERIFIED_DB=1 only for a database on a private host network",
+        );
+    }
+    if allow_plaintext {
+        return Ok(());
+    }
+    Err(
+        "CREDENTIALS_DATABASE_URL does not enforce TLS (set sslmode=verify-full). \
+         Ciphertext, audit rows and tokens would cross the network in clear. Set \
+         CREDENTIALS_ALLOW_PLAINTEXT_DB=1 only for a database on a private host network",
+    )
 }
 
 async fn connect_store(database_url: &str) -> Arc<SqlStore> {
@@ -496,5 +511,30 @@ mod tests {
         assert!(is_postgres_url("postgres://u:p@db/x"));
         assert!(is_postgres_url("postgresql://u:p@db/x"));
         assert!(!is_postgres_url("sqlite://file.db"));
+    }
+
+    #[test]
+    fn production_postgres_tls_requires_verify_full_unless_overridden() {
+        assert!(check_postgres_tls("sqlite://file.db", false, false).is_ok());
+        assert!(
+            check_postgres_tls("postgres://u:p@db/x?sslmode=verify-full", false, false).is_ok()
+        );
+        for unverified in [
+            "postgres://u:p@db/x?sslmode=require",
+            "postgres://u:p@db/x?sslmode=verify-ca",
+        ] {
+            assert!(check_postgres_tls(unverified, false, false).is_err());
+            assert!(check_postgres_tls(unverified, true, false).is_ok());
+            assert!(check_postgres_tls(unverified, false, true).is_ok());
+        }
+        for plaintext in [
+            "postgres://u:p@db/x",
+            "postgres://u:p@db/x?sslmode=disable",
+            "postgres://u:p@db/x?sslmode=prefer",
+        ] {
+            assert!(check_postgres_tls(plaintext, false, false).is_err());
+            assert!(check_postgres_tls(plaintext, true, false).is_err());
+            assert!(check_postgres_tls(plaintext, false, true).is_ok());
+        }
     }
 }
