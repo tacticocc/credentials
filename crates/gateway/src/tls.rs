@@ -232,10 +232,8 @@ pub async fn serve_tls(
                 move |request: hyper::Request<hyper::body::Incoming>| {
                     let (parts, body) = request.into_parts();
                     let body = TimedBody::new(axum::body::Body::new(body));
-                    let request = axum::extract::Request::from_parts(
-                        parts,
-                        axum::body::Body::new(body),
-                    );
+                    let request =
+                        axum::extract::Request::from_parts(parts, axum::body::Body::new(body));
                     route_request_with_timeout(app.clone(), request, HTTP_REQUEST_TIMEOUT)
                 },
             );
@@ -290,17 +288,60 @@ mod tests {
         assert_eq!(error.to_string(), "request body idle timeout");
     }
 
+    struct TrickleBody {
+        remaining: usize,
+        delay: Duration,
+        sleep: Pin<Box<tokio::time::Sleep>>,
+    }
+
+    impl TrickleBody {
+        fn new(chunks: usize, delay: Duration) -> Self {
+            Self {
+                remaining: chunks,
+                delay,
+                sleep: Box::pin(tokio::time::sleep(delay)),
+            }
+        }
+    }
+
+    impl HttpBody for TrickleBody {
+        type Data = axum::body::Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            let this = self.get_mut();
+            if this.remaining == 0 {
+                return Poll::Ready(None);
+            }
+            if this.sleep.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            this.remaining -= 1;
+            this.sleep
+                .as_mut()
+                .reset(tokio::time::Instant::now() + this.delay);
+            Poll::Ready(Some(Ok(Frame::data(axum::body::Bytes::from_static(b"x")))))
+        }
+    }
+
     #[tokio::test]
     async fn body_hits_total_timeout() {
         let mut body = TimedBody::with_timeouts(
-            axum::body::Body::from("late body"),
-            Duration::from_secs(1),
-            Duration::ZERO,
+            axum::body::Body::new(TrickleBody::new(20, Duration::from_millis(15))),
+            Duration::from_millis(200),
+            Duration::from_millis(45),
         );
-        let error = poll_body(&mut body)
-            .await
-            .expect("timeout frame")
-            .expect_err("late body must fail before forwarding");
+        let mut error = None;
+        while let Some(frame) = poll_body(&mut body).await {
+            if let Err(err) = frame {
+                error = Some(err);
+                break;
+            }
+        }
+        let error = error.expect("trickling body must hit total timeout");
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert_eq!(error.to_string(), "request body total timeout");
     }
