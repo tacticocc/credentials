@@ -219,6 +219,13 @@ pub fn verify_agent_window(events: &[AuditRecord]) -> bool {
     true
 }
 
+/// Check an anchored event and every following event in sequence order.
+/// Both the anchored event itself and every subsequent link must hash to
+/// their stored values.
+pub fn verify_anchored_window(anchored: &AuditRecord, following: &[AuditRecord]) -> bool {
+    hashes_match(anchored) && verify_window(anchored.hash, anchored.seq, following)
+}
+
 fn hashes_match(event: &AuditRecord) -> bool {
     let body = canonical_body(event);
     if workspace_hash(&event.prev_hash, &body) != event.hash {

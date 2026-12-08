@@ -167,16 +167,21 @@ Deletion of rows is hygiene.
 flowchart TD
   delete["Delete workspace"]
   gw["Gateway-wrapped rows"]
-  e2e["End-to-end rows, planned M3"]
+  e2e["End-to-end rows"]
   rootgone["Tenant root key destroyed"]
   unread["Wrapped KEKs no longer open"]
+  rowsgone["Server-held ciphertext and recovery wraps deleted"]
+  deleted["Workspace status is deleted, not shredded"]
+  ceremony["Customer destruction ceremony"]
   recipients["Every customer recipient of the workspace key destroyed"]
   egone["Those versions no longer open"]
   delete --> gw
   delete --> e2e
   gw --> rootgone
   rootgone --> unread
-  e2e --> recipients
+  e2e --> rowsgone
+  rowsgone --> deleted
+  ceremony --> recipients
   recipients --> egone
 ```
 
@@ -191,14 +196,22 @@ It appends `tenant.delete.scheduled`.
 After `not_before`, the dev provider rejects decrypt.
 Inject against a workspace that is not `active` fails before `Decrypt`.
 Cancel is allowed only while destruction is still pending.
-A poller sets `shredded` and appends `tenant.shredded`.
+A poller sets `shredded` and appends `tenant.shredded` when the workspace has
+no registered end-to-end workspace key.
 Audit rows are not encrypted under the tenant root, so the delete event survives the shred.
 
-**Implemented** for e2e rows as a different shred.
+**Implemented** for e2e rows as server-side deletion, not cryptographic shred.
 An e2e version is wrapped for the customer workspace key, not for the tenant KEK.
 Destruction of the KMS root does not shred those versions.
-Shred them by destroying every customer recipient that can open the workspace key.
+After the retention deadline, the control plane deletes secret rows, workspace
+encapsulation keys, and stored recovery wraps. It sets `deleted` and appends
+`tenant.deleted`. It does not append `tenant.shredded`.
+The current service has no customer destruction ceremony or attestation route.
+Cryptographically shred backups only by destroying every customer recipient
+that can open the workspace key.
 A backup of any one recipient undoes that shred.
+A dev workspace with a registered end-to-end key also ends in `deleted`.
+Destroying its tenant root does not shred end-to-end backups.
 
 The target hierarchy for that mode is in section 4.
 The control plane stores the payload ciphertext and a wrapped data key.
@@ -714,7 +727,7 @@ The encryption spec remains normative for the envelope.
 - The public API is client-agnostic. The in-tree client is `credentials-client`.
 - `wrap_mode` and `e2e_encapsulation` exist. `wrap_mode=e2e` stores CRD2. The production control plane does not open those rows. `credentials-injector` opens them.
 - DPoP `htu` comes from `CREDENTIALS_PUBLIC_URL`. A dev gateway without that variable uses the request host and the TLS flag. The handler does not read `x-dpop-htu`. The migration creates `revoked_jtis`. Inject reads that table. A disabled agent returns 401 without an audit row. A failed DPoP proof or a replayed DPoP `jti` appends `secret.access.denied` first. `secret.access.delivered` and `secret.access.failed` ignore an append error. The allow event does not.
-- Workspace delete revokes sessions. The dev gateway deletes secret rows and schedules shred. The production control plane holds no root key, so it stores a deadline, keeps the ciphertext for 7 days, and then deletes it. A poller sets `shredded`. Cancel exists while destruction is pending. The migration creates `rewrap_jobs`. KEK rotation rewraps data keys in the gateway process.
+- Workspace delete revokes sessions. The dev gateway deletes secret rows and schedules root-key shred. The production control plane holds no root key, so it stores a deadline, keeps the ciphertext for 7 days, and then deletes ciphertext and stored recovery material. The poller sets `shredded` only after dev root-key destruction. It sets `deleted` for the end-to-end control plane and does not claim customer-held factors are gone. Cancel exists during the waiting period. The migration creates `rewrap_jobs`. KEK rotation rewraps data keys in the gateway process.
 - The public listener rejects `env` and `header`. The local socket (`CREDENTIALS_LOCAL_DIR`, mode `0700`, same-uid peer check) returns `{ env_name, value }` or `{ header_name, value }`. It does not forward header delivery through `Upstream`.
 - `credentials-edge` has Vault Transit, AWS KMS, a WebAuthn software authenticator, and OIDC PKCE helpers. `Gateway::control_plane` does not call the KMS adapters. SAML is not implemented. The dashboard HTML does not decrypt. There is no live hosted service. The integration job puts one compliance-mode object in MinIO. It does not call AWS S3. There is no Nitro EIF. `credentials-edge` verifies a `COSE_Sign1` ES384 document against a caller-pinned root. CI uses a test root, not a live enclave. PKCS#11 is not in the tree. The production signer is still a `DevSigner` argument on `Gateway::control_plane`.
 

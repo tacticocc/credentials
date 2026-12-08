@@ -3,7 +3,7 @@
 //! The audit event is committed before the KEK is unwrapped. If that append
 //! fails, the data key stays wrapped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -126,9 +126,14 @@ pub struct Gateway {
     kek_cache: Mutex<HashMap<Uuid, CachedKek>>,
     kek_flight: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
     anchor_track: Mutex<AnchorTrack>,
-    /// Per-workspace result of checking the anchored tip against the store,
-    /// once per process. `false` means a mismatch, which stays refused.
-    anchor_checked: Mutex<HashMap<Uuid, bool>>,
+    /// Per-workspace lock serializing anchor verification and checkpoint
+    /// publication so concurrent publishers cannot fork a workspace checkpoint
+    /// without blocking unrelated workspaces.
+    checkpoint_publish: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    /// Workspaces that have passed their initial post-startup anchor check.
+    anchor_boot_checked: Mutex<HashSet<Uuid>>,
+    /// Per-workspace anchor mismatches, which stay refused until restart.
+    anchor_failed: Mutex<HashSet<Uuid>>,
     pub metrics_integrity: AtomicU64,
     unwrap_secrets: bool,
     public_origin: Option<String>,
@@ -257,7 +262,9 @@ impl Gateway {
                 failed_since: None,
                 max_lag: AUDIT_ANCHOR_MAX_LAG,
             }),
-            anchor_checked: Mutex::new(HashMap::new()),
+            checkpoint_publish: Mutex::new(HashMap::new()),
+            anchor_boot_checked: Mutex::new(HashSet::new()),
+            anchor_failed: Mutex::new(HashSet::new()),
             metrics_integrity: AtomicU64::new(0),
             unwrap_secrets: true,
             public_origin: None,
@@ -296,7 +303,9 @@ impl Gateway {
                 failed_since: None,
                 max_lag: AUDIT_ANCHOR_MAX_LAG,
             }),
-            anchor_checked: Mutex::new(HashMap::new()),
+            checkpoint_publish: Mutex::new(HashMap::new()),
+            anchor_boot_checked: Mutex::new(HashSet::new()),
+            anchor_failed: Mutex::new(HashSet::new()),
             metrics_integrity: AtomicU64::new(0),
             unwrap_secrets: false,
             public_origin: None,
@@ -367,6 +376,7 @@ impl Gateway {
                     kms_key_ref: key_ref.clone(),
                     credential_hash: hash,
                     audit_seq: 0,
+                    has_customer_key: false,
                     delete_after: None,
                 },
                 KekRow {
@@ -1314,8 +1324,9 @@ impl Gateway {
                 vec![("delete_after".into(), AuditValue::U64(delete_after))],
             ))
             .await?;
-        // Dev rows go now; the root key is the shred. The control plane keeps
-        // the ciphertext until the deadline so a cancel can restore it.
+        // Dev secret rows go now; the root key shreds gateway-wrapped backups.
+        // A registered customer key still prevents an end-to-end shred claim.
+        // The control plane keeps ciphertext until a cancel deadline.
         if self.unwrap_secrets {
             self.store.delete_secret_material(workspace.id).await?;
         }
@@ -1378,25 +1389,35 @@ impl Gateway {
         Ok(())
     }
 
-    /// Shred every `deleting` workspace whose deadline has passed. A failure
-    /// on one workspace is logged and the loop moves on. Returns the number
-    /// shredded in this pass.
+    /// Finalize every `deleting` workspace whose deadline has passed. A dev
+    /// workspace without a customer key is shredded after root-key
+    /// destruction. An end-to-end workspace is deleted without claiming
+    /// customer-held keys are gone. A failure on one workspace is logged and
+    /// the loop moves on. Returns the number finalized in this pass.
     pub async fn poll_shreds(&self) -> Result<u32, ApiError> {
         let now = self.clock.unix_secs();
         let mut count = 0u32;
         for workspace in self.store.workspaces_with_status("deleting").await? {
-            match self.shred_if_due(&workspace, now).await {
+            match self.finalize_deletion_if_due(&workspace, now).await {
                 Ok(true) => count += 1,
                 Ok(false) => {}
                 Err(err) => {
-                    tracing::warn!(workspace_id = %workspace.id, error = %err, "workspace shred failed");
+                    tracing::warn!(workspace_id = %workspace.id, error = %err, "workspace deletion finalization failed");
                 }
             }
         }
         Ok(count)
     }
 
-    async fn shred_if_due(&self, workspace: &WorkspaceRow, now: u64) -> Result<bool, ApiError> {
+    async fn finalize_deletion_if_due(
+        &self,
+        workspace: &WorkspaceRow,
+        now: u64,
+    ) -> Result<bool, ApiError> {
+        // A registered customer workspace key means this workspace can contain
+        // end-to-end backups that root-key destruction cannot shred. This flag
+        // survives key-row cleanup so a retry cannot overstate destruction.
+        let has_customer_key = !self.unwrap_secrets || workspace.has_customer_key;
         let due = if self.unwrap_secrets {
             self.kms
                 .destroy_if_due(&workspace.kms_key_ref, now)
@@ -1406,6 +1427,11 @@ impl Gateway {
                 .delete_after
                 .is_some_and(|deadline| now >= deadline)
         };
+        let (terminal_status, terminal_event) = if has_customer_key {
+            ("deleted", "tenant.deleted")
+        } else {
+            ("shredded", "tenant.shredded")
+        };
         if !due {
             return Ok(false);
         }
@@ -1413,13 +1439,16 @@ impl Gateway {
             self.store.delete_secret_material(workspace.id).await?;
         }
         self.store
+            .delete_customer_key_material(workspace.id)
+            .await?;
+        self.store
             .revoke_workspace_credentials(workspace.id, now)
             .await?;
         self.store
-            .append_audit(self.audit(workspace.id, None, "tenant.shredded", Vec::new()))
+            .append_audit(self.audit(workspace.id, None, terminal_event, Vec::new()))
             .await?;
         self.store
-            .set_workspace_status(workspace.id, "shredded")
+            .set_workspace_status(workspace.id, terminal_status)
             .await?;
         self.drop_workspace_keks(workspace.id);
         Ok(true)
@@ -1670,7 +1699,7 @@ impl Gateway {
 
     async fn publish_all(&self, force: bool) -> Result<u32, ApiError> {
         let mut count = 0u32;
-        for status in ["active", "deleting", "shredded"] {
+        for status in ["active", "deleting", "deleted", "shredded"] {
             for workspace in self.store.workspaces_with_status(status).await? {
                 match self.publish_one(workspace.id, force).await {
                     Ok(true) => count += 1,
@@ -1696,22 +1725,21 @@ impl Gateway {
         Ok(())
     }
 
-    /// Check, once per workspace per process, that the newest anchored tip
-    /// is signed by this gateway and still matches the stored chain. A
-    /// mismatch is remembered, counted, audited, and refused with
-    /// `AuditAnchorUnavailable` until restart. Runs before a new checkpoint
-    /// so a rewritten chain is never re-anchored.
-    async fn verify_anchor_once(&self, workspace_id: Uuid) -> Result<(), ApiError> {
-        let known = self
-            .anchor_checked
+    /// Read and authenticate the newest external anchor before every publish.
+    /// A mismatch is remembered, counted, audited, and refused with
+    /// `AuditAnchorUnavailable` until restart. The caller validates the full
+    /// anchor-to-tip window from one store snapshot.
+    async fn verified_anchor(
+        &self,
+        workspace_id: Uuid,
+    ) -> Result<Option<crate::anchor::AnchoredTip>, ApiError> {
+        let failed = self
+            .anchor_failed
             .lock()
             .expect("anchor lock")
-            .get(&workspace_id)
-            .copied();
-        match known {
-            Some(true) => return Ok(()),
-            Some(false) => return Err(ApiError::AuditAnchorUnavailable),
-            None => {}
+            .contains(&workspace_id);
+        if failed {
+            return Err(ApiError::AuditAnchorUnavailable);
         }
         let Some(tip) = self
             .anchor
@@ -1719,23 +1747,22 @@ impl Gateway {
             .await
             .map_err(|_| ApiError::AuditAnchorUnavailable)?
         else {
-            self.anchor_checked
-                .lock()
-                .expect("anchor lock")
-                .insert(workspace_id, true);
-            return Ok(());
+            return Ok(None);
         };
         let message = checkpoint_message(workspace_id, tip.seq, &tip.tip_hash);
         let signed = self.signer.verify_message(&message, &tip.signature);
-        let stored = self.hash_at(workspace_id, tip.seq).await?;
-        let intact = signed && tip.seq > 0 && stored == Some(tip.tip_hash);
-        self.anchor_checked
+        if signed && tip.seq > 0 {
+            return Ok(Some(tip));
+        }
+        self.record_anchor_mismatch(workspace_id, tip.seq).await;
+        Err(ApiError::AuditAnchorUnavailable)
+    }
+
+    async fn record_anchor_mismatch(&self, workspace_id: Uuid, anchored_seq: u64) {
+        self.anchor_failed
             .lock()
             .expect("anchor lock")
-            .insert(workspace_id, intact);
-        if intact {
-            return Ok(());
-        }
+            .insert(workspace_id);
         self.metrics_integrity.fetch_add(1, Ordering::Relaxed);
         tracing::warn!(%workspace_id, "anchored audit tip does not match the store");
         let _ = self
@@ -1744,38 +1771,107 @@ impl Gateway {
                 workspace_id,
                 None,
                 "audit.anchor.mismatch",
-                vec![("anchored_seq".into(), AuditValue::U64(tip.seq))],
+                vec![("anchored_seq".into(), AuditValue::U64(anchored_seq))],
             ))
             .await;
-        Err(ApiError::AuditAnchorUnavailable)
+    }
+
+    fn publish_gate(&self, workspace_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        self.checkpoint_publish
+            .lock()
+            .expect("anchor lock")
+            .entry(workspace_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn checkpoint_is_due(
+        &self,
+        workspace_id: Uuid,
+        seq: u64,
+        previous: Option<&crate::store::CheckpointRow>,
+        now: u64,
+        force: bool,
+    ) -> bool {
+        if previous.is_some_and(|row| row.seq == seq && row.anchored_at.is_some()) {
+            return false;
+        }
+        let track = self.anchor_track.lock().expect("anchor lock");
+        let last = track
+            .last_checkpoint_at
+            .get(&workspace_id)
+            .copied()
+            .unwrap_or(track.started_at);
+        let gap = seq.saturating_sub(previous.map(|row| row.seq).unwrap_or(0));
+        force || gap >= CHECKPOINT_EVERY_EVENTS || now.saturating_sub(last) >= CHECKPOINT_EVERY_SECS
     }
 
     async fn publish_one(&self, workspace_id: Uuid, force: bool) -> Result<bool, ApiError> {
-        self.verify_anchor_once(workspace_id).await?;
-        let Some((seq, tip_hash)) = self.store.audit_tip(workspace_id).await? else {
-            return Ok(false);
-        };
-        let previous = self.store.latest_checkpoint(workspace_id).await?;
-        if previous
-            .as_ref()
-            .is_some_and(|row| row.seq == seq && row.anchored_at.is_some())
+        if self
+            .anchor_failed
+            .lock()
+            .expect("anchor lock")
+            .contains(&workspace_id)
         {
-            return Ok(false);
+            return Err(ApiError::AuditAnchorUnavailable);
         }
-        let now = self.clock.unix_secs();
-        let due = {
-            let track = self.anchor_track.lock().expect("anchor lock");
-            let last = track
-                .last_checkpoint_at
-                .get(&workspace_id)
-                .copied()
-                .unwrap_or(track.started_at);
-            let gap = seq.saturating_sub(previous.as_ref().map(|row| row.seq).unwrap_or(0));
-            force
-                || gap >= CHECKPOINT_EVERY_EVENTS
-                || now.saturating_sub(last) >= CHECKPOINT_EVERY_SECS
+        let boot_checked = self
+            .anchor_boot_checked
+            .lock()
+            .expect("anchor lock")
+            .contains(&workspace_id);
+        if boot_checked && !force {
+            let Some((seq, _)) = self.store.audit_tip(workspace_id).await? else {
+                return Ok(false);
+            };
+            let previous = self.store.latest_checkpoint(workspace_id).await?;
+            let now = self.clock.unix_secs();
+            if !self.checkpoint_is_due(workspace_id, seq, previous.as_ref(), now, false) {
+                return Ok(false);
+            }
+        }
+
+        let gate = self.publish_gate(workspace_id);
+        let _publish = gate.lock().await;
+        let anchor = self.verified_anchor(workspace_id).await?;
+        let current = match anchor.as_ref() {
+            Some(tip) => {
+                let window = self.store.audit_window_from(workspace_id, tip.seq).await?;
+                let Some((anchored, following)) = window.split_first() else {
+                    self.record_anchor_mismatch(workspace_id, tip.seq).await;
+                    return Err(ApiError::AuditAnchorUnavailable);
+                };
+                if anchored.seq != tip.seq
+                    || anchored.hash != tip.tip_hash
+                    || !crate::audit::verify_anchored_window(anchored, following)
+                {
+                    self.record_anchor_mismatch(workspace_id, tip.seq).await;
+                    return Err(ApiError::AuditAnchorUnavailable);
+                }
+                let current = following.last().unwrap_or(anchored);
+                Ok(Some((current.seq, current.hash)))
+            }
+            None => self.store.audit_tip(workspace_id).await,
         };
-        if !due {
+        let Some((seq, tip_hash)) = (match current {
+            Ok(tip) => tip,
+            Err(ApiError::AuditAnchorUnavailable) => {
+                let anchored_seq = anchor.as_ref().map(|tip| tip.seq).unwrap_or(0);
+                self.record_anchor_mismatch(workspace_id, anchored_seq)
+                    .await;
+                return Err(ApiError::AuditAnchorUnavailable);
+            }
+            Err(err) => return Err(err),
+        }) else {
+            return Ok(false);
+        };
+        self.anchor_boot_checked
+            .lock()
+            .expect("anchor lock")
+            .insert(workspace_id);
+        let previous = self.store.latest_checkpoint(workspace_id).await?;
+        let now = self.clock.unix_secs();
+        if !self.checkpoint_is_due(workspace_id, seq, previous.as_ref(), now, force) {
             return Ok(false);
         }
         let message = checkpoint_message(workspace_id, seq, &tip_hash);

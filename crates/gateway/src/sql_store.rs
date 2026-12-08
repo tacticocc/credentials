@@ -6,8 +6,8 @@
 //!
 //! Postgres links rustls with the aws-lc-rs provider. The URL is passed to
 //! sqlx unchanged: an explicit `sslmode` is honoured and a missing one takes
-//! the sqlx default (`prefer`). [`SqlStore::postgres_url_enforces_tls`] tells
-//! production startup whether the URL refuses a plaintext connection.
+//! the sqlx default (`prefer`). Production startup uses the helpers on
+//! [`SqlStore`] to distinguish authenticated TLS from weaker transports.
 
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -71,6 +71,7 @@ macro_rules! workspace_from {
             kms_key_ref: $row.try_get("kms_key_ref").map_err(map_db)?,
             credential_hash: hash.map(arr32).transpose()?.unwrap_or([0u8; 32]),
             audit_seq: u64_from($row.try_get("audit_seq").map_err(map_db)?)?,
+            has_customer_key: $row.try_get("has_customer_key").map_err(map_db)?,
             delete_after: delete_after.map(u64_from).transpose()?,
         })
     }};
@@ -201,6 +202,21 @@ fn is_postgres(url: &str) -> bool {
 
 /// The `sslmode` values that refuse a plaintext connection.
 const TLS_SSLMODES: &[&str] = &["require", "verify-ca", "verify-full"];
+/// The only `sslmode` that verifies both the certificate chain and hostname.
+const AUTHENTICATED_TLS_SSLMODE: &str = "verify-full";
+
+fn postgres_ssl_modes(url: &str) -> Option<Vec<String>> {
+    if !is_postgres(url) {
+        return None;
+    }
+    let parsed = url::Url::parse(url).ok()?;
+    let modes: Vec<String> = parsed
+        .query_pairs()
+        .filter(|(key, _)| key == "sslmode")
+        .map(|(_, value)| value.into_owned())
+        .collect();
+    (!modes.is_empty()).then_some(modes)
+}
 
 fn map_db(err: sqlx::Error) -> ApiError {
     if let Some(db) = err.as_database_error() {
@@ -286,10 +302,26 @@ impl SqlStore {
                 .connect_with(options)
                 .await
                 .map_err(map_db)?;
-            sqlx::migrate!("./migrations/sqlite")
-                .run(&pool)
+            let mut conn = pool.acquire().await.map_err(map_db)?;
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *conn)
                 .await
-                .map_err(map_migrate)?;
+                .map_err(map_db)?;
+            let migrated = sqlx::migrate!("./migrations/sqlite").run(&mut *conn).await;
+            sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut *conn)
+                .await
+                .map_err(map_db)?;
+            migrated.map_err(map_migrate)?;
+            let violations = sqlx::query("PRAGMA foreign_key_check")
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_db)?;
+            if !violations.is_empty() {
+                tracing::error!(count = violations.len(), "sqlite foreign key check failed");
+                return Err(ApiError::StoreUnavailable);
+            }
+            drop(conn);
             SqlPool::Sqlite(pool)
         } else {
             return Err(ApiError::StoreUnavailable);
@@ -299,23 +331,20 @@ impl SqlStore {
 
     /// True when a Postgres URL sets `sslmode` to `require`, `verify-ca` or
     /// `verify-full`. A missing `sslmode`, a weaker one, or a repeated key
-    /// with any weaker value is false. Production refuses such a URL.
+    /// with any weaker value is false.
     pub fn postgres_url_enforces_tls(url: &str) -> bool {
-        if !is_postgres(url) {
-            return false;
-        }
-        let Ok(parsed) = url::Url::parse(url) else {
-            return false;
-        };
-        let modes: Vec<String> = parsed
-            .query_pairs()
-            .filter(|(key, _)| key == "sslmode")
-            .map(|(_, value)| value.into_owned())
-            .collect();
-        !modes.is_empty()
-            && modes
+        postgres_ssl_modes(url).is_some_and(|modes| {
+            modes
                 .iter()
                 .all(|mode| TLS_SSLMODES.contains(&mode.as_str()))
+        })
+    }
+
+    /// True when every `sslmode` in a Postgres URL is `verify-full`, which
+    /// verifies both the certificate chain and the configured hostname.
+    pub fn postgres_url_authenticates_peer(url: &str) -> bool {
+        postgres_ssl_modes(url)
+            .is_some_and(|modes| modes.iter().all(|mode| mode == AUTHENTICATED_TLS_SSLMODE))
     }
 
     pub fn engine_name(&self) -> &'static str {
@@ -348,12 +377,13 @@ impl Store for SqlStore {
     async fn insert_workspace(&self, row: WorkspaceRow, kek: KekRow) -> Result<(), ApiError> {
         let mut tx = self.begin().await?;
         let created = now_nanos();
-        on_tx!(&mut tx, "INSERT INTO workspaces (id, status, kms_key_ref, audit_seq, created_at) VALUES (?, ?, ?, ?, ?)", |db, q| {
+        on_tx!(&mut tx, "INSERT INTO workspaces (id, status, kms_key_ref, audit_seq, has_customer_key, created_at) VALUES (?, ?, ?, ?, ?, ?)", |db, q| {
             sqlx::query(q)
                 .bind(row.id)
                 .bind(&row.status)
                 .bind(&row.kms_key_ref)
                 .bind(i64_from(row.audit_seq)?)
+                .bind(row.has_customer_key)
                 .bind(created)
                 .execute(&mut **db)
                 .await
@@ -375,7 +405,7 @@ impl Store for SqlStore {
 
     async fn workspace_by_hash(&self, hash: &[u8; 32]) -> Result<WorkspaceRow, ApiError> {
         let sql =
-            "SELECT w.id, w.status, w.kms_key_ref, w.audit_seq, w.delete_after, c.secret_hash AS credential_hash \
+            "SELECT w.id, w.status, w.kms_key_ref, w.audit_seq, w.has_customer_key, w.delete_after, c.secret_hash AS credential_hash \
                    FROM workspace_credentials c \
                    JOIN workspaces w ON w.id = c.workspace_id \
                    WHERE c.secret_hash = ? AND c.revoked_at IS NULL";
@@ -393,7 +423,7 @@ impl Store for SqlStore {
     }
 
     async fn workspace(&self, id: Uuid) -> Result<WorkspaceRow, ApiError> {
-        let sql = "SELECT w.id, w.status, w.kms_key_ref, w.audit_seq, w.delete_after, \
+        let sql = "SELECT w.id, w.status, w.kms_key_ref, w.audit_seq, w.has_customer_key, w.delete_after, \
                    (SELECT c.secret_hash FROM workspace_credentials c \
                     WHERE c.workspace_id = w.id AND c.revoked_at IS NULL \
                     ORDER BY c.created_at LIMIT 1) AS credential_hash \
@@ -1052,8 +1082,25 @@ impl Store for SqlStore {
         commit(tx).await
     }
 
+    async fn delete_customer_key_material(&self, workspace_id: Uuid) -> Result<(), ApiError> {
+        let mut tx = self.begin().await?;
+        for sql in [
+            "DELETE FROM recovery_recipients WHERE workspace_id = ?",
+            "DELETE FROM workspace_keys WHERE workspace_id = ?",
+        ] {
+            on_tx!(&mut tx, sql, |db, q| {
+                sqlx::query(q)
+                    .bind(workspace_id)
+                    .execute(&mut **db)
+                    .await
+                    .map_err(map_db)?;
+            });
+        }
+        commit(tx).await
+    }
+
     async fn workspaces_with_status(&self, status: &str) -> Result<Vec<WorkspaceRow>, ApiError> {
-        let sql = "SELECT w.id, w.status, w.kms_key_ref, w.audit_seq, w.delete_after, \
+        let sql = "SELECT w.id, w.status, w.kms_key_ref, w.audit_seq, w.has_customer_key, w.delete_after, \
                    (SELECT c.secret_hash FROM workspace_credentials c \
                     WHERE c.workspace_id = w.id AND c.revoked_at IS NULL \
                     ORDER BY c.created_at LIMIT 1) AS credential_hash \
@@ -1084,6 +1131,26 @@ impl Store for SqlStore {
                 let seq = u64_from(row.try_get("seq").map_err(map_db)?)?;
                 let hash = arr32(row.try_get::<Vec<u8>, _>("hash").map_err(map_db)?)?;
                 Ok(Some((seq, hash)))
+            }
+        )
+    }
+
+    async fn audit_window_from(
+        &self,
+        workspace_id: Uuid,
+        anchored_seq: u64,
+    ) -> Result<Vec<AuditRecord>, ApiError> {
+        on_pool!(
+            self,
+            &format!("{AUDIT_COLS} WHERE workspace_id = ? AND seq >= ? ORDER BY seq"),
+            |db, q| {
+                let rows = sqlx::query(q)
+                    .bind(workspace_id)
+                    .bind(i64_from(anchored_seq)?)
+                    .fetch_all(db)
+                    .await
+                    .map_err(map_db)?;
+                rows.iter().map(|row| audit_from!(row)).collect()
             }
         )
     }
@@ -1184,8 +1251,9 @@ impl Store for SqlStore {
             return Err(ApiError::BadRequest);
         }
         let created = now_nanos();
-        on_pool!(
-            self,
+        let mut tx = self.begin().await?;
+        on_tx!(
+            &mut tx,
             "INSERT INTO workspace_keys (id, workspace_id, encapsulation_key, created_at) VALUES (?, ?, ?, ?)",
             |db, q| {
                 sqlx::query(q)
@@ -1193,12 +1261,24 @@ impl Store for SqlStore {
                     .bind(row.workspace_id)
                     .bind(row.encapsulation_key.as_slice())
                     .bind(created)
-                    .execute(db)
+                    .execute(&mut **db)
                     .await
                     .map_err(map_db)?;
-                Ok(())
             }
-        )
+        );
+        on_tx!(
+            &mut tx,
+            "UPDATE workspaces SET has_customer_key = ? WHERE id = ?",
+            |db, q| {
+                sqlx::query(q)
+                    .bind(true)
+                    .bind(row.workspace_id)
+                    .execute(&mut **db)
+                    .await
+                    .map_err(map_db)?;
+            }
+        );
+        commit(tx).await
     }
 
     async fn workspace_key(&self, workspace_id: Uuid) -> Result<WorkspaceKeyRow, ApiError> {
@@ -1668,6 +1748,24 @@ mod tests {
         ));
         assert!(!enforce("sqlite://dev.sqlite?sslmode=require"));
         assert!(!enforce("not a url"));
+    }
+
+    #[test]
+    fn only_verify_full_authenticates_postgres_peer() {
+        let authenticate = SqlStore::postgres_url_authenticates_peer;
+        assert!(!authenticate("postgres://u@db/app?sslmode=require"));
+        assert!(!authenticate("postgres://u@db/app?sslmode=verify-ca"));
+        assert!(authenticate(
+            "postgres://u@db/app?application_name=g&sslmode=verify-full"
+        ));
+        assert!(authenticate(
+            "postgres://u@db/app?sslmode=verify-full&sslmode=verify-full"
+        ));
+        assert!(!authenticate(
+            "postgres://u@db/app?sslmode=verify-full&sslmode=require"
+        ));
+        assert!(!authenticate("postgres://u@db/app"));
+        assert!(!authenticate("sqlite://dev.sqlite?sslmode=verify-full"));
     }
 
     #[test]

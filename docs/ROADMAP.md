@@ -208,7 +208,7 @@ M3 changes who can open an e2e secret.
 ### Exit criteria
 
 - A restart keeps workspaces, secrets, sessions, and the audit chain.
-- A second version, a cancelled shred, and a completed shred each write the matching audit event. Inject on a `deleting` or `shredded` workspace fails before `Decrypt`.
+- A second version, a cancelled shred, and a completed shred each write the matching audit event. Inject on a `deleting`, `deleted`, or `shredded` workspace fails before `Decrypt`.
 - A second rewrap wraps zero rows and leaves the ciphertext unchanged (spec test 15).
 - A failed audit append or a lagged anchor blocks decrypt on the dev-gateway path.
 - An allow-listed HTTPS host succeeds on `cargo run`. Tests reject a redirect and a header append.
