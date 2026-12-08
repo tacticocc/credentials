@@ -12,6 +12,12 @@ pub enum InjectorError {
     Signature,
     /// The grant is outside its validity window or claims a long lifetime.
     Expired,
+    /// The grant was already claimed for a delivery attempt.
+    Replay,
+    /// Durable replay state could not be created or synchronized.
+    ReplayState,
+    /// The system clock is earlier than the Unix epoch.
+    Clock,
     /// The ids, ciphertext hash, or delivery fields do not match.
     Policy,
     /// The proxy method is not one of the allowed methods.
@@ -45,6 +51,9 @@ impl fmt::Display for InjectorError {
             Self::Unsigned => "the grant is not signed",
             Self::Signature => "the grant signature did not verify",
             Self::Expired => "the grant is expired or not yet valid",
+            Self::Replay => "the grant was already used",
+            Self::ReplayState => "the durable grant state is unavailable",
+            Self::Clock => "the system clock is before 1970",
             Self::Policy => "the grant does not match its policy",
             Self::Method => "the grant method is not allowed",
             Self::Url => "the grant url is not allowed",

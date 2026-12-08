@@ -73,7 +73,7 @@ Check `revoked_jtis` on every inject request. A revoked `jti` is an authenticati
 
 Bind each DPoP proof to the request method, the request URI, and the access token. Reject a proof `jti` that the store has already claimed.
 
-Sign every end-to-end release. The injector verifies the grant signature before it reads a grant field. It rejects an unsigned grant. Change the grant format in the gateway and in the injector together. `crates/injector/tests/gateway_grant.rs` links both and fails on drift.
+Sign every end-to-end release with a fresh random `jti`. The injector verifies the grant signature before it reads a grant field. It rejects an unsigned grant, rechecks expiration at delivery, and atomically claims `jti` in durable private state before opening the secret. A failure after that claim remains consumed; request a new grant instead of retrying an ambiguous request. Change the grant format in the gateway and in the injector together. `crates/injector/tests/gateway_grant.rs` links both and fails on drift.
 
 Do not return a proxy response that contains the secret. Do not add `TRACE` or `CONNECT` to the method list.
 

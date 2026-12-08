@@ -373,6 +373,7 @@ async fn control_plane_signs_a_grant_the_published_key_verifies() {
     assert_eq!(grant["v"], 1);
     assert_eq!(grant["iss"], gateway.issuer());
     assert_eq!(grant["kid"], response["grant_kid"]);
+    assert!(uuid::Uuid::parse_str(grant["jti"].as_str().unwrap()).is_ok());
     assert_eq!(grant["workspace_id"], created.id.to_string());
     assert_eq!(grant["secret_id"], ids.secret_id.to_string());
     assert_eq!(grant["version_id"], ids.version_id.to_string());
@@ -483,6 +484,7 @@ fn injector_would_accept(grant: &serde_json::Value, grant_kid: &serde_json::Valu
                 .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
     );
     for field in [
+        "jti",
         "workspace_id",
         "secret_id",
         "version_id",
