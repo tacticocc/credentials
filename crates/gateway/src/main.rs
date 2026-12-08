@@ -95,7 +95,7 @@ async fn main() {
                 tracing::error!(error = %err, "audit checkpoint failed");
             }
             if let Err(err) = poller.poll_shreds().await {
-                tracing::error!(error = %err, "shred poller failed");
+                tracing::error!(error = %err, "deletion poller failed");
             }
             if let Err(err) = poller.resume_rewrap_jobs().await {
                 tracing::error!(error = %err, "rewrap job failed");

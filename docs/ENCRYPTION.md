@@ -685,6 +685,15 @@ Set `status` to `active`.
 
 E2e versions are not shredded by step 4.
 Section 12 states that shred.
+For an e2e control-plane workspace, keep ciphertext during the same retention
+window so the customer can cancel deletion. At the deadline, delete secret
+rows, the workspace encapsulation key, and every stored recovery wrap. Revoke
+workspace credentials. Append `tenant.deleted` and set `status` to `deleted`.
+Do not append `tenant.shredded`: the control plane cannot prove destruction of
+customer-held decapsulation keys or recovery factors. The current service has
+no customer destruction ceremony or attestation route.
+A dev workspace with a registered customer workspace key follows the same
+event and status rule. Tenant-root destruction cannot shred its e2e backups.
 
 A production configuration that uses one shared root key for every workspace does not comply with this section.
 Do not add a silent substitute.
@@ -705,9 +714,10 @@ Do not store base64 in the database.
 ```sql
 CREATE TABLE workspaces (
     id                   uuid PRIMARY KEY,
-    status               text NOT NULL CHECK (status IN ('active', 'deleting', 'shredded')),
+    status               text NOT NULL CHECK (status IN ('active', 'deleting', 'deleted', 'shredded')),
     kms_key_ref          text NOT NULL,
     audit_seq            bigint NOT NULL DEFAULT 0,
+    has_customer_key     boolean NOT NULL DEFAULT false,
     audit_retention_days integer NOT NULL DEFAULT 90,
     created_at           timestamptz NOT NULL,
     deleting_at          timestamptz,
@@ -1048,8 +1058,9 @@ A hash chain beside the protected rows does not stop an attacker who can rewrite
 | `token.issued` | A session was minted. | The new agent. |
 | `token.revoked` | A session or a `jti` was revoked. | The target agent. |
 | `kek.rotated` | A new KEK became active. | Null. |
-| `tenant.delete.scheduled` | Shred was scheduled. | Null. |
-| `tenant.delete.cancelled` | Shred was cancelled during the waiting period. | Null. |
+| `tenant.delete.scheduled` | Deletion or root-key shred entered its waiting period. | Null. |
+| `tenant.delete.cancelled` | Deletion or root-key shred was cancelled during the waiting period. | Null. |
+| `tenant.deleted` | E2e server-held ciphertext and recovery rows are deleted; customer-held factors are not attested destroyed. | Null. |
 | `tenant.shredded` | The KMS key is gone, or the e2e recipients are destroyed. | Null. |
 
 Payload fields, all of which are metadata:
@@ -1178,7 +1189,7 @@ There is no live hosted service.
 
 Do not encrypt audit rows with the tenant root key.
 They contain no secret plaintext, so they can outlive a shred.
-The default retention after `tenant.shredded` is 90 days.
+The default retention after `tenant.deleted` or `tenant.shredded` is 90 days.
 Then delete that workspace audit rows.
 The signed anchors follow the anchor bucket retention policy.
 Keep that retention for at least 90 days unless a written contract says otherwise.
@@ -1288,7 +1299,7 @@ Errors:
 | 401 | `unauthenticated` | The token is missing or bad, or the DPoP proof is bad. |
 | 403 | `forbidden` | Scope, host, delivery mode, or a disabled secret. Use this same code for each case so the token cannot probe. |
 | 404 | `not_found` | The secret is unknown in this workspace, or the secret is in another workspace. Do not distinguish the two cases. |
-| 409 | `workspace_deleting` | Status is `deleting` or `shredded`. |
+| 409 | `workspace_deleting` | Status is `deleting`, `deleted`, or `shredded`. |
 | 413 | `payload_too_large` | The value exceeds the maximum. |
 | 500 | `decrypt_failed` | Any integrity failure. Use a generic body. |
 | 502 | `upstream_failed` | The proxy did not complete the upstream call. The secret was already unwrapped. Append `secret.access.failed`. |
@@ -1426,6 +1437,9 @@ Consequences:
 - The hosted operator, a database thief, and a compromised control plane cannot read the secret. That is the property.
 - The control plane cannot inject the secret, because it cannot decrypt it. Injection requires the injector, which holds the unlocked decapsulation key and performs env, header, or proxy injection. If that component is locked or offline, the agent gets nothing.
 - Loss of every recipient loses the secrets. A recipient is a device, a WebAuthn PRF output, an offline Argon2id kit, or a teammate. The control plane stores those wraps. There is no operator recipient. The operator cannot reconstruct the key.
+- Control-plane deletion removes its ciphertext, workspace encapsulation key,
+  and stored recipient wraps. It reports `deleted`, not `shredded`, because a
+  customer-held factor and a ciphertext backup can still recover plaintext.
 - A move of an existing `wrap_mode=gateway` secret into this mode requires the plaintext one time. The client decrypts through the dev gateway, rewraps to the client key, and then the gateway-wrapped DEK row is replaced. That one read is visible in the audit log. After it, the operator cannot read that version.
 
 The dev path still creates a tenant root key and a KEK for every workspace.

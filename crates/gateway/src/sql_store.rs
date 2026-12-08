@@ -71,6 +71,7 @@ macro_rules! workspace_from {
             kms_key_ref: $row.try_get("kms_key_ref").map_err(map_db)?,
             credential_hash: hash.map(arr32).transpose()?.unwrap_or([0u8; 32]),
             audit_seq: u64_from($row.try_get("audit_seq").map_err(map_db)?)?,
+            has_customer_key: $row.try_get("has_customer_key").map_err(map_db)?,
             delete_after: delete_after.map(u64_from).transpose()?,
         })
     }};
@@ -301,10 +302,26 @@ impl SqlStore {
                 .connect_with(options)
                 .await
                 .map_err(map_db)?;
-            sqlx::migrate!("./migrations/sqlite")
-                .run(&pool)
+            let mut conn = pool.acquire().await.map_err(map_db)?;
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *conn)
                 .await
-                .map_err(map_migrate)?;
+                .map_err(map_db)?;
+            let migrated = sqlx::migrate!("./migrations/sqlite").run(&mut *conn).await;
+            sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut *conn)
+                .await
+                .map_err(map_db)?;
+            migrated.map_err(map_migrate)?;
+            let violations = sqlx::query("PRAGMA foreign_key_check")
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_db)?;
+            if !violations.is_empty() {
+                tracing::error!(count = violations.len(), "sqlite foreign key check failed");
+                return Err(ApiError::StoreUnavailable);
+            }
+            drop(conn);
             SqlPool::Sqlite(pool)
         } else {
             return Err(ApiError::StoreUnavailable);
@@ -360,12 +377,13 @@ impl Store for SqlStore {
     async fn insert_workspace(&self, row: WorkspaceRow, kek: KekRow) -> Result<(), ApiError> {
         let mut tx = self.begin().await?;
         let created = now_nanos();
-        on_tx!(&mut tx, "INSERT INTO workspaces (id, status, kms_key_ref, audit_seq, created_at) VALUES (?, ?, ?, ?, ?)", |db, q| {
+        on_tx!(&mut tx, "INSERT INTO workspaces (id, status, kms_key_ref, audit_seq, has_customer_key, created_at) VALUES (?, ?, ?, ?, ?, ?)", |db, q| {
             sqlx::query(q)
                 .bind(row.id)
                 .bind(&row.status)
                 .bind(&row.kms_key_ref)
                 .bind(i64_from(row.audit_seq)?)
+                .bind(row.has_customer_key)
                 .bind(created)
                 .execute(&mut **db)
                 .await
@@ -387,7 +405,7 @@ impl Store for SqlStore {
 
     async fn workspace_by_hash(&self, hash: &[u8; 32]) -> Result<WorkspaceRow, ApiError> {
         let sql =
-            "SELECT w.id, w.status, w.kms_key_ref, w.audit_seq, w.delete_after, c.secret_hash AS credential_hash \
+            "SELECT w.id, w.status, w.kms_key_ref, w.audit_seq, w.has_customer_key, w.delete_after, c.secret_hash AS credential_hash \
                    FROM workspace_credentials c \
                    JOIN workspaces w ON w.id = c.workspace_id \
                    WHERE c.secret_hash = ? AND c.revoked_at IS NULL";
@@ -405,7 +423,7 @@ impl Store for SqlStore {
     }
 
     async fn workspace(&self, id: Uuid) -> Result<WorkspaceRow, ApiError> {
-        let sql = "SELECT w.id, w.status, w.kms_key_ref, w.audit_seq, w.delete_after, \
+        let sql = "SELECT w.id, w.status, w.kms_key_ref, w.audit_seq, w.has_customer_key, w.delete_after, \
                    (SELECT c.secret_hash FROM workspace_credentials c \
                     WHERE c.workspace_id = w.id AND c.revoked_at IS NULL \
                     ORDER BY c.created_at LIMIT 1) AS credential_hash \
@@ -1064,8 +1082,25 @@ impl Store for SqlStore {
         commit(tx).await
     }
 
+    async fn delete_customer_key_material(&self, workspace_id: Uuid) -> Result<(), ApiError> {
+        let mut tx = self.begin().await?;
+        for sql in [
+            "DELETE FROM recovery_recipients WHERE workspace_id = ?",
+            "DELETE FROM workspace_keys WHERE workspace_id = ?",
+        ] {
+            on_tx!(&mut tx, sql, |db, q| {
+                sqlx::query(q)
+                    .bind(workspace_id)
+                    .execute(&mut **db)
+                    .await
+                    .map_err(map_db)?;
+            });
+        }
+        commit(tx).await
+    }
+
     async fn workspaces_with_status(&self, status: &str) -> Result<Vec<WorkspaceRow>, ApiError> {
-        let sql = "SELECT w.id, w.status, w.kms_key_ref, w.audit_seq, w.delete_after, \
+        let sql = "SELECT w.id, w.status, w.kms_key_ref, w.audit_seq, w.has_customer_key, w.delete_after, \
                    (SELECT c.secret_hash FROM workspace_credentials c \
                     WHERE c.workspace_id = w.id AND c.revoked_at IS NULL \
                     ORDER BY c.created_at LIMIT 1) AS credential_hash \
@@ -1196,8 +1231,9 @@ impl Store for SqlStore {
             return Err(ApiError::BadRequest);
         }
         let created = now_nanos();
-        on_pool!(
-            self,
+        let mut tx = self.begin().await?;
+        on_tx!(
+            &mut tx,
             "INSERT INTO workspace_keys (id, workspace_id, encapsulation_key, created_at) VALUES (?, ?, ?, ?)",
             |db, q| {
                 sqlx::query(q)
@@ -1205,12 +1241,24 @@ impl Store for SqlStore {
                     .bind(row.workspace_id)
                     .bind(row.encapsulation_key.as_slice())
                     .bind(created)
-                    .execute(db)
+                    .execute(&mut **db)
                     .await
                     .map_err(map_db)?;
-                Ok(())
             }
-        )
+        );
+        on_tx!(
+            &mut tx,
+            "UPDATE workspaces SET has_customer_key = ? WHERE id = ?",
+            |db, q| {
+                sqlx::query(q)
+                    .bind(true)
+                    .bind(row.workspace_id)
+                    .execute(&mut **db)
+                    .await
+                    .map_err(map_db)?;
+            }
+        );
+        commit(tx).await
     }
 
     async fn workspace_key(&self, workspace_id: Uuid) -> Result<WorkspaceKeyRow, ApiError> {
