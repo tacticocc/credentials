@@ -126,9 +126,12 @@ pub struct Gateway {
     kek_cache: Mutex<HashMap<Uuid, CachedKek>>,
     kek_flight: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
     anchor_track: Mutex<AnchorTrack>,
-    /// Serialize verification and append so concurrent publishers cannot
-    /// create two checkpoints from the same external anchor.
-    checkpoint_publish: tokio::sync::Mutex<()>,
+    /// Per-workspace lock serializing anchor verification and checkpoint
+    /// publication so concurrent publishers cannot fork a workspace checkpoint
+    /// without blocking unrelated workspaces.
+    checkpoint_publish: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    /// Workspaces that have passed their initial post-startup anchor check.
+    anchor_boot_checked: Mutex<HashSet<Uuid>>,
     /// Per-workspace anchor mismatches, which stay refused until restart.
     anchor_failed: Mutex<HashSet<Uuid>>,
     pub metrics_integrity: AtomicU64,
@@ -259,7 +262,8 @@ impl Gateway {
                 failed_since: None,
                 max_lag: AUDIT_ANCHOR_MAX_LAG,
             }),
-            checkpoint_publish: tokio::sync::Mutex::new(()),
+            checkpoint_publish: Mutex::new(HashMap::new()),
+            anchor_boot_checked: Mutex::new(HashSet::new()),
             anchor_failed: Mutex::new(HashSet::new()),
             metrics_integrity: AtomicU64::new(0),
             unwrap_secrets: true,
@@ -299,7 +303,8 @@ impl Gateway {
                 failed_since: None,
                 max_lag: AUDIT_ANCHOR_MAX_LAG,
             }),
-            checkpoint_publish: tokio::sync::Mutex::new(()),
+            checkpoint_publish: Mutex::new(HashMap::new()),
+            anchor_boot_checked: Mutex::new(HashSet::new()),
             anchor_failed: Mutex::new(HashSet::new()),
             metrics_integrity: AtomicU64::new(0),
             unwrap_secrets: false,
@@ -1750,8 +1755,63 @@ impl Gateway {
             .await;
     }
 
+    fn publish_gate(&self, workspace_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        self.checkpoint_publish
+            .lock()
+            .expect("anchor lock")
+            .entry(workspace_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn checkpoint_is_due(
+        &self,
+        workspace_id: Uuid,
+        seq: u64,
+        previous: Option<&crate::store::CheckpointRow>,
+        now: u64,
+        force: bool,
+    ) -> bool {
+        if previous.is_some_and(|row| row.seq == seq && row.anchored_at.is_some()) {
+            return false;
+        }
+        let track = self.anchor_track.lock().expect("anchor lock");
+        let last = track
+            .last_checkpoint_at
+            .get(&workspace_id)
+            .copied()
+            .unwrap_or(track.started_at);
+        let gap = seq.saturating_sub(previous.map(|row| row.seq).unwrap_or(0));
+        force || gap >= CHECKPOINT_EVERY_EVENTS || now.saturating_sub(last) >= CHECKPOINT_EVERY_SECS
+    }
+
     async fn publish_one(&self, workspace_id: Uuid, force: bool) -> Result<bool, ApiError> {
-        let _publish = self.checkpoint_publish.lock().await;
+        if self
+            .anchor_failed
+            .lock()
+            .expect("anchor lock")
+            .contains(&workspace_id)
+        {
+            return Err(ApiError::AuditAnchorUnavailable);
+        }
+        let boot_checked = self
+            .anchor_boot_checked
+            .lock()
+            .expect("anchor lock")
+            .contains(&workspace_id);
+        if boot_checked && !force {
+            let Some((seq, _)) = self.store.audit_tip(workspace_id).await? else {
+                return Ok(false);
+            };
+            let previous = self.store.latest_checkpoint(workspace_id).await?;
+            let now = self.clock.unix_secs();
+            if !self.checkpoint_is_due(workspace_id, seq, previous.as_ref(), now, false) {
+                return Ok(false);
+            }
+        }
+
+        let gate = self.publish_gate(workspace_id);
+        let _publish = gate.lock().await;
         let anchor = self.verified_anchor(workspace_id).await?;
         let current = match anchor.as_ref() {
             Some(tip) => {
@@ -1762,7 +1822,7 @@ impl Gateway {
                 };
                 if anchored.seq != tip.seq
                     || anchored.hash != tip.tip_hash
-                    || !verify_window(tip.tip_hash, tip.seq, following)
+                    || !crate::audit::verify_anchored_window(anchored, following)
                 {
                     self.record_anchor_mismatch(workspace_id, tip.seq).await;
                     return Err(ApiError::AuditAnchorUnavailable);
@@ -1784,27 +1844,13 @@ impl Gateway {
         }) else {
             return Ok(false);
         };
+        self.anchor_boot_checked
+            .lock()
+            .expect("anchor lock")
+            .insert(workspace_id);
         let previous = self.store.latest_checkpoint(workspace_id).await?;
-        if previous
-            .as_ref()
-            .is_some_and(|row| row.seq == seq && row.anchored_at.is_some())
-        {
-            return Ok(false);
-        }
         let now = self.clock.unix_secs();
-        let due = {
-            let track = self.anchor_track.lock().expect("anchor lock");
-            let last = track
-                .last_checkpoint_at
-                .get(&workspace_id)
-                .copied()
-                .unwrap_or(track.started_at);
-            let gap = seq.saturating_sub(previous.as_ref().map(|row| row.seq).unwrap_or(0));
-            force
-                || gap >= CHECKPOINT_EVERY_EVENTS
-                || now.saturating_sub(last) >= CHECKPOINT_EVERY_SECS
-        };
-        if !due {
+        if !self.checkpoint_is_due(workspace_id, seq, previous.as_ref(), now, force) {
             return Ok(false);
         }
         let message = checkpoint_message(workspace_id, seq, &tip_hash);

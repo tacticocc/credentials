@@ -124,15 +124,13 @@ async fn rewritten_history_is_not_reanchored_after_prior_success() {
     let trusted = anchor.latest(created.id).await.unwrap().unwrap();
 
     let database = sqlx::SqlitePool::connect(&database_url).await.unwrap();
-    sqlx::query(
-        "UPDATE audit_events SET prev_hash = ?, hash = ? WHERE workspace_id = ?",
-    )
-    .bind(vec![6u8; 32])
-    .bind(vec![7u8; 32])
-    .bind(created.id)
-    .execute(&database)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE audit_events SET prev_hash = ?, hash = ? WHERE workspace_id = ?")
+        .bind(vec![6u8; 32])
+        .bind(vec![7u8; 32])
+        .bind(created.id)
+        .execute(&database)
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM audit_checkpoints WHERE workspace_id = ?")
         .bind(created.id)
         .execute(&database)
@@ -144,6 +142,65 @@ async fn rewritten_history_is_not_reanchored_after_prior_success() {
     assert_eq!(retained.seq, trusted.seq);
     assert_eq!(retained.tip_hash, trusted.tip_hash);
     assert_eq!(retained.signature, trusted.signature);
+    assert_eq!(gateway.metrics_integrity.load(Ordering::Relaxed), 1);
+    database.close().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn tampered_anchored_event_body_is_rejected_even_with_matching_hash_column() {
+    let dir = std::env::temp_dir().join(format!(
+        "credentials-anchor-body-tamper-{}",
+        uuid::Uuid::now_v7()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let database_url = format!("sqlite://{}/dev.sqlite", dir.display());
+    let store = Arc::new(SqlStore::connect(&database_url).await.unwrap());
+    let anchor = Arc::new(MemoryAnchor::new());
+    let clock = Arc::new(ManualClock::new(1_700_000_000));
+    let gateway = Gateway::with_anchor(
+        store,
+        Arc::new(MemoryRootKeys::new(DevPolicy { allow_dev: true }).unwrap()),
+        Arc::new(RecordingUpstream::new()),
+        clock.clone(),
+        DevSigner::generate("dev-1").unwrap(),
+        anchor.clone(),
+    )
+    .unwrap();
+    let created = gateway.create_workspace().await.unwrap();
+    gateway
+        .create_secret(
+            &created.credential,
+            "prod/openai/api_key",
+            b"first-value",
+            policy(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gateway.shutdown().await.unwrap(), 1);
+    let trusted = anchor.latest(created.id).await.unwrap().unwrap();
+
+    // Alter the anchored row's event_type without changing its stored hash column.
+    let database = sqlx::SqlitePool::connect(&database_url).await.unwrap();
+    sqlx::query(
+        "UPDATE audit_events SET event_type = 'tampered.event' WHERE workspace_id = ? AND seq = ?",
+    )
+    .bind(created.id)
+    .bind(i64::try_from(trusted.seq).unwrap())
+    .execute(&database)
+    .await
+    .unwrap();
+    gateway
+        .create_secret(
+            &created.credential,
+            "prod/openai/other_key",
+            b"second-value",
+            policy(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(gateway.shutdown().await.unwrap(), 0);
     assert_eq!(gateway.metrics_integrity.load(Ordering::Relaxed), 1);
     database.close().await;
     let _ = std::fs::remove_dir_all(dir);

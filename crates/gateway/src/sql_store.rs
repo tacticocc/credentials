@@ -1095,9 +1095,7 @@ impl Store for SqlStore {
     ) -> Result<Vec<AuditRecord>, ApiError> {
         on_pool!(
             self,
-            &format!(
-                "{AUDIT_COLS} WHERE workspace_id = ? AND seq >= ? ORDER BY seq"
-            ),
+            &format!("{AUDIT_COLS} WHERE workspace_id = ? AND seq >= ? ORDER BY seq"),
             |db, q| {
                 let rows = sqlx::query(q)
                     .bind(workspace_id)
