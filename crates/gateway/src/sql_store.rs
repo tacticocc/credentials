@@ -287,10 +287,26 @@ impl SqlStore {
                 .connect_with(options)
                 .await
                 .map_err(map_db)?;
-            sqlx::migrate!("./migrations/sqlite")
-                .run(&pool)
+            let mut conn = pool.acquire().await.map_err(map_db)?;
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *conn)
                 .await
-                .map_err(map_migrate)?;
+                .map_err(map_db)?;
+            let migrated = sqlx::migrate!("./migrations/sqlite").run(&mut *conn).await;
+            sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut *conn)
+                .await
+                .map_err(map_db)?;
+            migrated.map_err(map_migrate)?;
+            let violations = sqlx::query("PRAGMA foreign_key_check")
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_db)?;
+            if !violations.is_empty() {
+                tracing::error!(count = violations.len(), "sqlite foreign key check failed");
+                return Err(ApiError::StoreUnavailable);
+            }
+            drop(conn);
             SqlPool::Sqlite(pool)
         } else {
             return Err(ApiError::StoreUnavailable);

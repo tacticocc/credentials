@@ -493,14 +493,10 @@ impl<P: RootKeyProvider> RootKeyProvider for CountingProvider<P> {
 fn usable_root(root: Option<&TenantRoot>, now: u64) -> Result<&[u8; 32], CryptoError> {
     let root = root.ok_or(CryptoError::RootKeyUnavailable)?;
     match root.life {
-        KeyLife::Active => root
-            .key
-            .as_deref()
-            .ok_or(CryptoError::RootKeyUnavailable),
-        KeyLife::Pending { not_before_unix } if now < not_before_unix => root
-            .key
-            .as_deref()
-            .ok_or(CryptoError::RootKeyUnavailable),
+        KeyLife::Active => root.key.as_deref().ok_or(CryptoError::RootKeyUnavailable),
+        KeyLife::Pending { not_before_unix } if now < not_before_unix => {
+            root.key.as_deref().ok_or(CryptoError::RootKeyUnavailable)
+        }
         KeyLife::Pending { .. } | KeyLife::Destroyed => Err(CryptoError::RootKeyUnavailable),
     }
 }
@@ -602,10 +598,7 @@ fn file_root(store: &FileStore, key_ref: &str, now: u64) -> Result<[u8; 32], Cry
         }
         _ => return Err(CryptoError::RootKeyUnavailable),
     }
-    let root_hex = key
-        .root_hex
-        .as_deref()
-        .ok_or(CryptoError::CorruptStore)?;
+    let root_hex = key.root_hex.as_deref().ok_or(CryptoError::CorruptStore)?;
     let bytes = hex_decode(root_hex).map_err(|_| CryptoError::CorruptStore)?;
     let array: [u8; 32] = bytes.try_into().map_err(|_| CryptoError::CorruptStore)?;
     Ok(array)
@@ -617,9 +610,8 @@ fn read_file(path: &Path) -> Result<FileStore, CryptoError> {
 }
 
 fn write_file(path: &Path, store: &FileStore) -> Result<(), CryptoError> {
-    let bytes = Zeroizing::new(
-        serde_json::to_vec_pretty(store).map_err(|_| CryptoError::CorruptStore)?,
-    );
+    let bytes =
+        Zeroizing::new(serde_json::to_vec_pretty(store).map_err(|_| CryptoError::CorruptStore)?);
     let tmp = path.with_extension("tmp");
     {
         let mut options = OpenOptions::new();
@@ -773,8 +765,7 @@ mod tests {
 
     #[test]
     fn dev_file_open_scrubs_legacy_destroyed_root_bytes() {
-        let dir =
-            std::env::temp_dir().join(format!("credentials-dev-upgrade-{}", Uuid::now_v7()));
+        let dir = std::env::temp_dir().join(format!("credentials-dev-upgrade-{}", Uuid::now_v7()));
         let path = dir.join("keys.json");
         let kms = DevFileRootKeys::open(&path, policy_ok()).unwrap();
         let key_ref = kms.create_tenant_root(Uuid::now_v7()).unwrap();

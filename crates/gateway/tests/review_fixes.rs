@@ -181,10 +181,7 @@ async fn control_plane_delete_cancel_and_finalize(store: Arc<dyn Store>) {
         .unwrap_err();
     assert_eq!(late.code(), "bad_request");
     assert_eq!(gateway.poll_shreds().await.unwrap(), 1);
-    assert_eq!(
-        store.workspace(created.id).await.unwrap().status,
-        "deleted"
-    );
+    assert_eq!(store.workspace(created.id).await.unwrap().status, "deleted");
     assert_eq!(
         store.latest_version(secret_id).await.unwrap_err().code(),
         "not_found"
@@ -233,6 +230,106 @@ async fn control_plane_deletion_works_on_sqlite() {
             .unwrap(),
     );
     control_plane_delete_cancel_and_finalize(store).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn sqlite_migration_0005_requeues_legacy_shredded_e2e_workspace() {
+    use std::str::FromStr;
+
+    let dir = std::env::temp_dir().join(format!("credentials-mig0005-{}", Uuid::now_v7()));
+    let legacy_dir = dir.join("legacy_migrations");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    for (name, sql) in [
+        (
+            "0001_init.sql",
+            include_str!("../migrations/sqlite/0001_init.sql"),
+        ),
+        (
+            "0002_e2e.sql",
+            include_str!("../migrations/sqlite/0002_e2e.sql"),
+        ),
+        (
+            "0003_revocation.sql",
+            include_str!("../migrations/sqlite/0003_revocation.sql"),
+        ),
+        (
+            "0004_deletion_and_replay.sql",
+            include_str!("../migrations/sqlite/0004_deletion_and_replay.sql"),
+        ),
+    ] {
+        std::fs::write(legacy_dir.join(name), sql).unwrap();
+    }
+
+    let db_url = format!("sqlite://{}/dev.sqlite", dir.display());
+    let options = sqlx::sqlite::SqliteConnectOptions::from_str(&db_url)
+        .unwrap()
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    sqlx::migrate::Migrator::new(legacy_dir.as_path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+
+    let ws = Uuid::now_v7();
+    let wk = Uuid::now_v7();
+    let rec = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO workspaces (id, status, kms_key_ref, audit_seq, created_at, shredded_at) \
+         VALUES (?, 'shredded', 'rejected', 0, 100, 200)",
+    )
+    .bind(ws)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workspace_keys (id, workspace_id, encapsulation_key, created_at) \
+         VALUES (?, ?, ?, 100)",
+    )
+    .bind(wk)
+    .bind(ws)
+    .bind(vec![1u8; 32])
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO recovery_recipients (id, workspace_id, kind, wrap_nonce, wrapped_key, created_at) \
+         VALUES (?, ?, 'device', ?, ?, 100)",
+    )
+    .bind(rec)
+    .bind(ws)
+    .bind(vec![2u8; 12])
+    .bind(vec![3u8; 48])
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let store = Arc::new(SqlStore::connect(&db_url).await.unwrap());
+    let migrated = store.workspace(ws).await.unwrap();
+    assert_eq!(migrated.status, "deleting");
+    assert!(migrated.has_customer_key);
+    assert_eq!(migrated.delete_after, Some(0));
+
+    let clock = Arc::new(ManualClock::new(1_700_000_000));
+    let gateway = control_plane(store.clone(), clock);
+    assert_eq!(gateway.poll_shreds().await.unwrap(), 1);
+    assert_eq!(store.workspace(ws).await.unwrap().status, "deleted");
+    assert_eq!(
+        store.workspace_key(ws).await.unwrap_err().code(),
+        "not_found"
+    );
+    assert!(store.list_recipients(ws).await.unwrap().is_empty());
+    let events = store.audit_for_workspace(ws).await.unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "tenant.deleted"));
+    assert!(!events
+        .iter()
+        .any(|event| event.event_type == "tenant.shredded"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
