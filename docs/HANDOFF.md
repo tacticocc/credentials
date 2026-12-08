@@ -41,7 +41,7 @@ cargo run -p credentials-gateway
 
 The dev gateway listens on `127.0.0.1:8080`. Keep that port on the local machine.
 
-Set `CREDENTIALS_ENV=production` to start the control plane that cannot unwrap. That mode requires `CREDENTIALS_SIGNING_KEY`, `CREDENTIALS_AUDIT_ANCHOR`, `CREDENTIALS_DATABASE_URL`, and `CREDENTIALS_PUBLIC_URL`. It also requires `CREDENTIALS_TLS_CERT` and `CREDENTIALS_TLS_KEY` unless `TLS_REQUIRE_HYBRID` is off. Read [SELF_HOST.md](SELF_HOST.md) for each variable.
+Set `CREDENTIALS_ENV=production` to start the control plane that cannot unwrap. That mode requires `CREDENTIALS_SIGNING_KEY`, `CREDENTIALS_AUDIT_ANCHOR`, `CREDENTIALS_DATABASE_URL`, `CREDENTIALS_PUBLIC_URL`, `CREDENTIALS_TLS_CERT`, and `CREDENTIALS_TLS_KEY`. `TLS_REQUIRE_HYBRID` controls the offered key-exchange groups, not whether TLS is enabled. Read [SELF_HOST.md](SELF_HOST.md) for each variable.
 
 The GitHub Actions workflow `.github/workflows/ci.yml` runs format, Clippy, tests, and `cargo deny` on Linux, macOS, and Windows.
 
