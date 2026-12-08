@@ -125,18 +125,26 @@ async fn main() {
     }
 
     let require_hybrid = match std::env::var("TLS_REQUIRE_HYBRID") {
-        Ok(value) => matches!(value.as_str(), "1" | "true" | "TRUE"),
-        Err(_) => !policy.allow_dev,
-    };
-    let cert_path = std::env::var("CREDENTIALS_TLS_CERT").ok();
-    let key_path = std::env::var("CREDENTIALS_TLS_KEY").ok();
-    if require_hybrid && (cert_path.is_none() || key_path.is_none()) {
-        eprintln!("TLS_REQUIRE_HYBRID is on. Set CREDENTIALS_TLS_CERT and CREDENTIALS_TLS_KEY");
-        std::process::exit(1);
+        Ok(value) => parse_tls_require_hybrid(Some(&value), policy.allow_dev),
+        Err(std::env::VarError::NotPresent) => parse_tls_require_hybrid(None, policy.allow_dev),
+        Err(std::env::VarError::NotUnicode(_)) => Err("TLS_REQUIRE_HYBRID must be valid Unicode"),
     }
-    let tls = cert_path.is_some() && key_path.is_some();
-    let login = oidc_login(addr, tls, public_url.as_deref());
-    if let (Some(cert_path), Some(key_path)) = (cert_path, key_path) {
+    .unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(1);
+    });
+    let configured_tls = tls_paths(
+        std::env::var("CREDENTIALS_TLS_CERT").ok(),
+        std::env::var("CREDENTIALS_TLS_KEY").ok(),
+        policy.allow_dev,
+        require_hybrid,
+    )
+    .unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(1);
+    });
+    let login = oidc_login(addr, configured_tls.is_some(), public_url.as_deref());
+    if let Some((cert_path, key_path)) = configured_tls {
         let certs = match load_certs(&cert_path) {
             Ok(certs) => certs,
             Err(err) => {
@@ -188,6 +196,36 @@ async fn main() {
     if let Err(err) = serve_with(gateway, addr, operator_token).await {
         eprintln!("server: {err}");
         std::process::exit(1);
+    }
+}
+
+fn parse_tls_require_hybrid(value: Option<&str>, allow_dev: bool) -> Result<bool, &'static str> {
+    match value {
+        None => Ok(!allow_dev),
+        Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
+        Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
+        Some(_) => Err("TLS_REQUIRE_HYBRID must be 1, 0, true, or false"),
+    }
+}
+
+fn tls_paths(
+    cert_path: Option<String>,
+    key_path: Option<String>,
+    allow_dev: bool,
+    require_hybrid: bool,
+) -> Result<Option<(String, String)>, &'static str> {
+    match (cert_path, key_path) {
+        (Some(cert_path), Some(key_path)) => Ok(Some((cert_path, key_path))),
+        (None, None) if !allow_dev => {
+            Err("CREDENTIALS_TLS_CERT and CREDENTIALS_TLS_KEY are required in production")
+        }
+        (None, None) if require_hybrid => Err(
+            "CREDENTIALS_TLS_CERT and CREDENTIALS_TLS_KEY are required when TLS_REQUIRE_HYBRID is on",
+        ),
+        (None, None) => Ok(None),
+        _ => Err("CREDENTIALS_TLS_CERT and CREDENTIALS_TLS_KEY must be set together"),
     }
 }
 
@@ -486,5 +524,40 @@ mod tests {
         assert!(is_postgres_url("postgres://u:p@db/x"));
         assert!(is_postgres_url("postgresql://u:p@db/x"));
         assert!(!is_postgres_url("sqlite://file.db"));
+    }
+
+    #[test]
+    fn tls_hybrid_flag_accepts_only_known_boolean_values() {
+        assert_eq!(parse_tls_require_hybrid(None, false), Ok(true));
+        assert_eq!(parse_tls_require_hybrid(None, true), Ok(false));
+        assert_eq!(parse_tls_require_hybrid(Some("true"), false), Ok(true));
+        assert_eq!(parse_tls_require_hybrid(Some("FALSE"), false), Ok(false));
+        assert_eq!(parse_tls_require_hybrid(Some("1"), false), Ok(true));
+        assert_eq!(parse_tls_require_hybrid(Some("0"), false), Ok(false));
+        assert!(parse_tls_require_hybrid(Some("yes"), false).is_err());
+        assert!(parse_tls_require_hybrid(Some(" true"), false).is_err());
+    }
+
+    #[test]
+    fn production_requires_tls_independently_of_hybrid_kex() {
+        assert!(tls_paths(None, None, false, false).is_err());
+        assert!(tls_paths(Some("cert.pem".into()), None, false, false).is_err());
+        assert!(tls_paths(None, Some("key.pem".into()), false, false).is_err());
+        assert_eq!(
+            tls_paths(
+                Some("cert.pem".into()),
+                Some("key.pem".into()),
+                false,
+                false
+            ),
+            Ok(Some(("cert.pem".into(), "key.pem".into())))
+        );
+    }
+
+    #[test]
+    fn development_can_listen_without_tls_when_hybrid_kex_is_off() {
+        assert_eq!(tls_paths(None, None, true, false), Ok(None));
+        assert!(tls_paths(None, None, true, true).is_err());
+        assert!(tls_paths(Some("cert.pem".into()), None, true, false).is_err());
     }
 }
