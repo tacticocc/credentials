@@ -119,7 +119,7 @@ OIDC discovery is not cached. `/v1/login` allows 16 concurrent identity-provider
 
 The secret-in-response check compares exact bytes. It does not catch a base64 or URL-encoded copy. It skips a value shorter than 8 bytes. An allow-listed host is still inside the trust boundary.
 
-The TLS listener has a handshake timeout and a header timeout. A slow request body after the headers has no timeout.
+The TLS listener bounds handshake, header, body-idle, body-total, request, and connection time. It closes each connection after one response so idle keep-alive clients release their permit.
 
 `Gateway::audit_log` still loads and verifies the whole chain. The HTTP route no longer calls it. Do not put it back on a request path.
 
@@ -135,7 +135,7 @@ No real AWS Nitro document has gone through `verify_attestation`. The tests buil
 
 No test makes a real HTTPS call through `HttpUpstream::new` or through the injector `ReqwestTransport`. The tests use a local server or a recorder.
 
-No test covers `serve_tls` from end to end. The accept retry, the timeouts, and the connection limit have no test. The 503 paths of the login handlers have no test.
+No test covers `serve_tls` from end to end. The accept retry and connection limit have no test. The 503 paths of the login handlers have no test.
 
 Dex is the only identity provider that the login has run against.
 
