@@ -107,7 +107,7 @@ No person has reviewed pull request #28. Agents wrote it. It changed about 8,400
 
 ### Left on purpose
 
-The audit chain is an unkeyed hash chain. A writer with database access can rebuild it. Detection rests on the signed checkpoints and on the anchor check that runs once for each workspace in each process. A keyed chain is a format change.
+The audit chain is an unkeyed hash chain. A writer with database access can rebuild events after the latest checkpoint. Detection of older rewrites rests on signed checkpoints and on the continuity check that re-reads the external anchor before every publish. A keyed chain is a format change.
 
 One Ed25519 key signs agent tokens, audit checkpoints, and grants. Each signature has its own prefix. The three uses do not have separate keys. An anchored tip carries no key id, so a signing-key rotation fails the anchor check. Add a key id to the anchor format before you rotate that key.
 
