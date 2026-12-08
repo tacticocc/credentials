@@ -6,8 +6,9 @@ Status: public pre-alpha. The project has no customers, no certification, and no
 
 | Variable | Role |
 | --- | --- |
-| `CREDENTIALS_DATABASE_URL` | SQLite or Postgres URL. A Postgres URL needs `sslmode=require`, `verify-ca`, or `verify-full`. Use `verify-full` for a database on another host. |
-| `CREDENTIALS_ALLOW_PLAINTEXT_DB` | Set to `1` to accept a Postgres URL without TLS. Use it only for a database on a private network. |
+| `CREDENTIALS_DATABASE_URL` | SQLite or Postgres URL. Production requires `sslmode=verify-full` for Postgres, which verifies the certificate chain and hostname. Set `sslrootcert` when the database uses a private CA. |
+| `CREDENTIALS_ALLOW_UNVERIFIED_DB` | Set to `1` to accept `sslmode=require` or `verify-ca`, which encrypt without authenticating the configured hostname. Use it only for a database on a private network. |
+| `CREDENTIALS_ALLOW_PLAINTEXT_DB` | Set to `1` to accept a Postgres URL that can use plaintext or unverified TLS. Use it only for a database on a private network. |
 | `CREDENTIALS_PUBLIC_URL` | Required. The `https` origin that clients call, with no path. DPoP `htu` uses it. |
 | `CREDENTIALS_SIGNING_KEY` | Seed file for token, audit, and grant signatures. It does not unwrap secrets. |
 | `CREDENTIALS_AUDIT_ANCHOR` | Append-only file of checkpoint signatures. It is not object storage with a retention lock. |
