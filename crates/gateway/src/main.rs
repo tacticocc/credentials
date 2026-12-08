@@ -127,9 +127,7 @@ async fn main() {
     let require_hybrid = match std::env::var("TLS_REQUIRE_HYBRID") {
         Ok(value) => parse_tls_require_hybrid(Some(&value), policy.allow_dev),
         Err(std::env::VarError::NotPresent) => parse_tls_require_hybrid(None, policy.allow_dev),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err("TLS_REQUIRE_HYBRID must be valid Unicode")
-        }
+        Err(std::env::VarError::NotUnicode(_)) => Err("TLS_REQUIRE_HYBRID must be valid Unicode"),
     }
     .unwrap_or_else(|err| {
         eprintln!("{err}");
