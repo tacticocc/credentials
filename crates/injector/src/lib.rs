@@ -14,6 +14,7 @@ mod error;
 mod grant;
 mod intent;
 mod json;
+mod oauth;
 mod replay;
 #[cfg(test)]
 mod tests;
@@ -34,5 +35,9 @@ pub use grant::{
 pub use intent::{
     authorize_grant, parse_delivery_intent, AuthorizedGrant, ContentTypeRule, DeliveryIntent,
     ExpectedDelivery, ProxyIntent,
+};
+pub use oauth::{
+    renew_e2e_oauth_seat, OAuthBundle, OAuthTokenResponse, OAuthTokenTransport, RenewedSeatVersion,
+    ReqwestOAuthTransport,
 };
 pub use replay::ReplayCache;

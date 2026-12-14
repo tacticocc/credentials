@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use credentials_crypto::{DevFileRootKeys, DevPolicy};
 use credentials_gateway::{
-    generate_dpop, verify_chain, Clock, Delivery, DeliveryPolicy, DevSigner, Gateway,
-    InjectRequest, Now, SqlStore,
+    generate_dpop, verify_chain, Clock, CreateByosSeat, Delivery, DeliveryPolicy, DevSigner,
+    Gateway, InjectRequest, Now, SqlStore,
 };
 use uuid::Uuid;
 
@@ -52,6 +52,27 @@ async fn round_trip(database_url: &str, dir: &std::path::Path) {
         )
         .await
         .unwrap();
+    let seat = gateway
+        .create_byos_seat(
+            &created.credential,
+            CreateByosSeat {
+                provider: "openai".into(),
+                label: "ChatGPT Pro · Primary".into(),
+                plan: "chatgpt_pro".into(),
+                account_hint: "durable@tactico.dev".into(),
+                secret_name: "prod/openai/api_key".into(),
+                priority: 0,
+                enabled: true,
+                token_expires_at: Some(clock.unix_secs() + 3600),
+            },
+        )
+        .await
+        .unwrap();
+    let lease = gateway
+        .acquire_byos_renewal_lease(&created.credential, seat.id, "worker-durable", Some(60))
+        .await
+        .unwrap();
+    assert_eq!(lease.renewal_fence, 1);
     let dpop = generate_dpop().unwrap();
     let agent = gateway
         .create_agent(&created.credential, "runner")
@@ -108,6 +129,22 @@ async fn round_trip(database_url: &str, dir: &std::path::Path) {
     assert!(log
         .iter()
         .any(|event| event.event_type == "secret.access.delivered"));
+    assert!(log
+        .iter()
+        .any(|event| event.event_type == "byos.seat.created"));
+    let persisted_seats = gateway
+        .list_byos_seats(&created.credential, Some("openai"))
+        .await
+        .unwrap();
+    assert_eq!(persisted_seats.len(), 1);
+    assert_eq!(persisted_seats[0].id, seat.id);
+    assert_eq!(persisted_seats[0].renewal_fence, 1);
+    // Single-writer lease survives process restart across SQLite and Postgres.
+    let conflict = gateway
+        .acquire_byos_renewal_lease(&created.credential, seat.id, "worker-2", Some(60))
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code(), "conflict");
 }
 
 #[tokio::test]

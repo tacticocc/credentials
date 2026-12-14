@@ -46,6 +46,8 @@ pub enum InjectorError {
     Name,
     /// Sealing a value failed.
     Seal,
+    /// Customer-side OAuth token renewal failed or returned an invalid token.
+    OAuthRenewal,
 }
 
 impl fmt::Display for InjectorError {
@@ -72,6 +74,7 @@ impl fmt::Display for InjectorError {
             Self::Import => "a .env line could not be parsed",
             Self::Name => "a name cannot be used as a secret name",
             Self::Seal => "sealing failed",
+            Self::OAuthRenewal => "oauth token renewal failed",
         };
         formatter.write_str(text)
     }
