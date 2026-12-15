@@ -1,13 +1,17 @@
 <p align="center">
-  <a href="https://github.com/tacticocc/credentials/actions/workflows/ci.yml"><img src="https://github.com/tacticocc/credentials/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0"></a>
+  <img src="assets/credentials-logo.svg" width="96" height="96" alt="Credentials logo">
 </p>
 
 <h1 align="center">Credentials</h1>
 
 <p align="center">
-  Pre-alpha gateway for agent secrets.<br>
+  Pre-alpha post-quantum zero-knowledge gateway for agent secrets.<br>
   The project has no customers and no certification.
+</p>
+
+<p align="center">
+  <a href="https://github.com/tacticocc/credentials/actions/workflows/ci.yml"><img src="https://github.com/tacticocc/credentials/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0"></a>
 </p>
 
 <p align="center">
@@ -44,9 +48,10 @@ This repository is pre-alpha. It does not claim a production SLA.
 
 - [Rust](https://www.rust-lang.org/)
 - [Tokio](https://tokio.rs/) and [Axum](https://github.com/tokio-rs/axum)
-- [rustls](https://github.com/rustls/rustls) with [aws-lc-rs](https://github.com/aws/aws-lc-rs)
+- [rustls](https://github.com/rustls/rustls) with [aws-lc-rs](https://github.com/aws/aws-lc-rs) for TLS 1.3 and hybrid `X25519MLKEM768` (group 4588)
 - [RustCrypto aes-gcm](https://github.com/RustCrypto/AEADs) for AES-256-GCM
-- [RustCrypto x-wing](https://github.com/RustCrypto/KEMs) for X25519 and ML-KEM-768
+- [RustCrypto KEMs](https://github.com/RustCrypto/KEMs) (`x-wing`, `ml-kem`, `hqc-kem`) for crypto-agile `CRD3` envelopes (`xwing-768`, `x25519-mlkem1024`, and lattice-hedged `x25519-mlkem768-hqc192`, backward-compatible with `CRD2`)
+- [RustCrypto signatures](https://github.com/RustCrypto/signatures) (`ed25519-dalek`, `ml-dsa`, `slh-dsa`) for fail-closed hybrid `Ed25519+ML-DSA-65` grants and pure hash-based `Ed25519+SLH-DSA-SHAKE-128f` audit checkpoints
 
 ## Getting started
 
@@ -118,6 +123,6 @@ Do not send secret values in a report.
 
 ## Acknowledgments
 
-- [RustCrypto](https://github.com/RustCrypto) for AES-256-GCM, X-Wing, and Ed25519.
+- [RustCrypto](https://github.com/RustCrypto) for AES-256-GCM, X-Wing, ML-KEM, HQC-KEM, Ed25519, ML-DSA, and SLH-DSA.
 - [rustls](https://github.com/rustls/rustls) and [aws-lc](https://github.com/aws/aws-lc) for TLS 1.3 and group 4588.
 - The README layout follows the section order of the [Best-README-Template](https://github.com/othneildrew/Best-README-Template). The text is for this project.
