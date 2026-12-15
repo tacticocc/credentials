@@ -1,17 +1,15 @@
 <p align="center">
-  <img src="assets/credentials-logo.svg" width="96" height="96" alt="Credentials logo">
-</p>
-
-<h1 align="center">Credentials</h1>
-
-<p align="center">
-  Pre-alpha post-quantum zero-knowledge gateway for agent secrets.<br>
-  The project has no customers and no certification.
+  <img src="assets/credentials-banner.png" width="100%" alt="Credentials — Post-Quantum Zero-Knowledge Secret Injector">
 </p>
 
 <p align="center">
   <a href="https://github.com/tacticocc/credentials/actions/workflows/ci.yml"><img src="https://github.com/tacticocc/credentials/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0"></a>
+</p>
+
+<p align="center">
+  Pre-alpha post-quantum zero-knowledge gateway for agent secrets.<br>
+  The project has no customers and no certification.
 </p>
 
 <p align="center">
