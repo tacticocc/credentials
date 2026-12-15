@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use credentials_crypto::{
-    open_secret, random_bytes, rewrap_dek, seal_secret, DevPolicy, KekContext, OpenSecret,
-    RootKeyProvider, RootKeyState, UnwrappedKek, VersionIds, DEFAULT_MAX_SECRET_BYTES,
-    E2E_DEK_WRAP_ALG, E2E_ENCAPSULATION_KEY_LEN, E2E_ENCAPSULATION_LEN, PAYLOAD_ALG,
+    kem_suite, open_secret, random_bytes, rewrap_dek, seal_secret, DevPolicy, KekContext,
+    KemSuiteId, OpenSecret, RootKeyProvider, RootKeyState, SigSuiteId, UnwrappedKek, VersionIds,
+    DEFAULT_MAX_SECRET_BYTES, E2E_DEK_WRAP_ALG, E2E_ENCAPSULATION_LEN, PAYLOAD_ALG,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -243,6 +243,10 @@ pub struct E2eSubmission {
     pub dek_wrapped: Vec<u8>,
     pub encapsulation: Vec<u8>,
     pub plaintext_len: usize,
+    /// Optional explicit DEK wrap algorithm (`xwing-aes256gcm-v1` for CRD2, or
+    /// `crd3:<kem_suite>:aes256gcm` for CRD3). When `None`, defaults to CRD2
+    /// for `xwing-768` workspaces or CRD3 for newer suites.
+    pub dek_wrap_alg: Option<String>,
 }
 
 impl std::fmt::Debug for InjectResponse {
@@ -383,6 +387,16 @@ impl Gateway {
     /// `(kid, Ed25519 public key)`.
     pub fn signing_key(&self) -> (&str, [u8; 32]) {
         (self.signer.kid.as_str(), self.signer.public_key())
+    }
+
+    /// Hybrid post-quantum public keys published at `GET /v1/keys`:
+    /// `(kid, Ed25519+ML-DSA-65 grant/session key, Ed25519+SLH-DSA-SHAKE-128f root/checkpoint key)`.
+    pub fn hybrid_signing_keys(&self) -> (&str, &[u8], &[u8]) {
+        (
+            self.signer.kid.as_str(),
+            self.signer.grant_pq_public_key(),
+            self.signer.root_pq_public_key(),
+        )
     }
 
     pub fn set_audience(&mut self, audience: impl Into<String>) {
@@ -600,16 +614,11 @@ impl Gateway {
         if submitted.plaintext_len == 0 || submitted.plaintext_len > DEFAULT_MAX_SECRET_BYTES {
             return Err(ApiError::PayloadTooLarge);
         }
-        if submitted.payload_ciphertext.is_empty()
-            || submitted.dek_wrapped.is_empty()
-            || submitted.encapsulation.len() != E2E_ENCAPSULATION_LEN
-        {
+        if submitted.payload_ciphertext.is_empty() || submitted.dek_wrapped.is_empty() {
             return Err(ApiError::BadRequest);
         }
         let registered = self.store.workspace_key(workspace.id).await?;
-        if registered.id != submitted.workspace_key_id {
-            return Err(ApiError::BadRequest);
-        }
+        let dek_wrap_alg = resolve_e2e_dek_wrap_alg(&registered, &submitted)?;
         let kek_row = self.store.active_kek(workspace.id).await?;
         let version = VersionRow {
             id: submitted.version_id,
@@ -620,7 +629,7 @@ impl Gateway {
                 payload_alg: PAYLOAD_ALG.to_owned(),
                 payload_nonce: submitted.payload_nonce,
                 payload_ciphertext: submitted.payload_ciphertext,
-                dek_wrap_alg: E2E_DEK_WRAP_ALG.to_owned(),
+                dek_wrap_alg,
                 dek_wrap_nonce: submitted.dek_wrap_nonce,
                 dek_wrapped: submitted.dek_wrapped,
                 plaintext_len: submitted.plaintext_len,
@@ -703,9 +712,20 @@ impl Gateway {
         credential: &str,
         encapsulation_key: &[u8],
     ) -> Result<Uuid, ApiError> {
+        self.register_workspace_key_with_suite(credential, encapsulation_key, "xwing-768")
+            .await
+    }
+
+    pub async fn register_workspace_key_with_suite(
+        &self,
+        credential: &str,
+        encapsulation_key: &[u8],
+        kem_suite_name: &str,
+    ) -> Result<Uuid, ApiError> {
         let workspace = self.authenticate_workspace(credential).await?;
         self.ensure_active(&workspace)?;
-        if encapsulation_key.len() != E2E_ENCAPSULATION_KEY_LEN {
+        let suite_id = KemSuiteId::from_name(kem_suite_name).ok_or(ApiError::BadRequest)?;
+        if encapsulation_key.len() != kem_suite(suite_id).encapsulation_key_len() {
             return Err(ApiError::BadRequest);
         }
         let id = Uuid::now_v7();
@@ -714,7 +734,51 @@ impl Gateway {
                 id,
                 workspace_id: workspace.id,
                 encapsulation_key: encapsulation_key.to_vec(),
+                kem_suite: suite_id.as_str().to_owned(),
             })
+            .await?;
+        Ok(id)
+    }
+
+    /// Rotate the workspace's active customer encapsulation key (for example,
+    /// upgrading from CRD2 `xwing-768` to CRD3 `x25519-mlkem768-hqc192`).
+    /// Existing sealed rows remain readable under the previous key until
+    /// clients re-wrap them zero-knowledge into CRD3.
+    pub async fn rotate_workspace_key(
+        &self,
+        credential: &str,
+        encapsulation_key: &[u8],
+        kem_suite_name: &str,
+    ) -> Result<Uuid, ApiError> {
+        let workspace = self.authenticate_workspace(credential).await?;
+        self.ensure_active(&workspace)?;
+        let suite_id = KemSuiteId::from_name(kem_suite_name).ok_or(ApiError::BadRequest)?;
+        if encapsulation_key.len() != kem_suite(suite_id).encapsulation_key_len() {
+            return Err(ApiError::BadRequest);
+        }
+        let id = Uuid::now_v7();
+        let audit = self.audit(
+            workspace.id,
+            None,
+            "workspace.key.rotated",
+            vec![
+                ("workspace_key_id".into(), AuditValue::Uuid(id)),
+                (
+                    "kem_suite".into(),
+                    AuditValue::String(suite_id.as_str().to_owned()),
+                ),
+            ],
+        );
+        self.store
+            .rotate_workspace_key(
+                WorkspaceKeyRow {
+                    id,
+                    workspace_id: workspace.id,
+                    encapsulation_key: encapsulation_key.to_vec(),
+                    kem_suite: suite_id.as_str().to_owned(),
+                },
+                audit,
+            )
             .await?;
         Ok(id)
     }
@@ -1205,16 +1269,11 @@ impl Gateway {
         if submitted.plaintext_len == 0 || submitted.plaintext_len > DEFAULT_MAX_SECRET_BYTES {
             return Err(ApiError::PayloadTooLarge);
         }
-        if submitted.payload_ciphertext.is_empty()
-            || submitted.dek_wrapped.is_empty()
-            || submitted.encapsulation.len() != E2E_ENCAPSULATION_LEN
-        {
+        if submitted.payload_ciphertext.is_empty() || submitted.dek_wrapped.is_empty() {
             return Err(ApiError::BadRequest);
         }
         let registered = self.store.workspace_key(workspace.id).await?;
-        if registered.id != submitted.workspace_key_id {
-            return Err(ApiError::BadRequest);
-        }
+        let dek_wrap_alg = resolve_e2e_dek_wrap_alg(&registered, &submitted)?;
         let seat = self.store.byos_seat(workspace.id, seat_id).await?;
         let secret = self
             .store
@@ -1235,7 +1294,7 @@ impl Gateway {
                 payload_alg: PAYLOAD_ALG.to_owned(),
                 payload_nonce: submitted.payload_nonce,
                 payload_ciphertext: submitted.payload_ciphertext,
-                dek_wrap_alg: E2E_DEK_WRAP_ALG.to_owned(),
+                dek_wrap_alg,
                 dek_wrap_nonce: submitted.dek_wrap_nonce,
                 dek_wrapped: submitted.dek_wrapped,
                 plaintext_len: submitted.plaintext_len,
@@ -1850,6 +1909,7 @@ impl Gateway {
             iat,
         })?;
         let grant_signature = self.signer.sign_grant(&grant);
+        let grant_pq_signature = self.signer.sign_grant_pq(&grant)?;
         self.audit_or_fail(
             workspace_id,
             Some(agent_id),
@@ -1864,11 +1924,18 @@ impl Gateway {
             ],
         )
         .await?;
+        let kem_suite_name = KemSuiteId::from_crd3_wrap_alg(&version.sealed.dek_wrap_alg)
+            .map(KemSuiteId::as_str)
+            .unwrap_or("xwing-768");
         let body = serde_json::json!({
             "grant": crate::b64::b64std_encode(&grant),
             "grant_signature": crate::b64::b64std_encode(&grant_signature),
+            "grant_pq_alg": SigSuiteId::Ed25519MlDsa65.as_str(),
+            "grant_pq_signature": crate::b64::b64std_encode(&grant_pq_signature),
             "grant_kid": self.signer.kid,
             "wrap_mode": "e2e",
+            "dek_wrap_alg": version.sealed.dek_wrap_alg,
+            "kem_suite": kem_suite_name,
             "workspace_id": workspace_id,
             "secret_id": version.secret_id,
             "version_id": version.id,
@@ -2547,6 +2614,7 @@ impl Gateway {
         }
         let message = checkpoint_message(workspace_id, seq, &tip_hash);
         let signature = self.signer.sign_message(&message);
+        let pq_signature = self.signer.sign_checkpoint_pq(&message)?;
         match self
             .anchor
             .put(workspace_id, seq, &tip_hash, &signature)
@@ -2561,6 +2629,8 @@ impl Gateway {
                         kid: self.signer.kid.clone(),
                         signature,
                         anchored_at: Some(now),
+                        pq_alg: Some(SigSuiteId::Ed25519SlhDsaShake128f.as_str().to_owned()),
+                        pq_signature: Some(pq_signature),
                     })
                     .await?;
                 let mut track = self.anchor_track.lock().expect("anchor lock");
@@ -2842,6 +2912,10 @@ fn build_grant(input: &GrantInput<'_>) -> Result<Vec<u8>, ApiError> {
         "ciphertext_sha256".into(),
         Value::from(hex_lower(&sha256(&input.version.sealed.payload_ciphertext))),
     );
+    grant.insert(
+        "dek_wrap_alg".into(),
+        Value::from(input.version.sealed.dek_wrap_alg.as_str()),
+    );
     match (input.request.delivery, input.target) {
         (Delivery::Proxy, DeliveryTarget::Header { name, format }) => {
             let host = input.host.ok_or(ApiError::Forbidden)?;
@@ -2914,6 +2988,52 @@ fn map_crypto(err: credentials_crypto::CryptoError) -> ApiError {
         | credentials_crypto::CryptoError::DevProviderInProduction => ApiError::KmsUnavailable,
         credentials_crypto::CryptoError::SecretLength => ApiError::PayloadTooLarge,
         _ => ApiError::DecryptFailed,
+    }
+}
+
+fn resolve_e2e_dek_wrap_alg(
+    registered: &WorkspaceKeyRow,
+    submitted: &E2eSubmission,
+) -> Result<String, ApiError> {
+    if registered.id != submitted.workspace_key_id {
+        return Err(ApiError::BadRequest);
+    }
+    let registered_suite =
+        KemSuiteId::from_name(&registered.kem_suite).ok_or(ApiError::BadRequest)?;
+    match submitted.dek_wrap_alg.as_deref() {
+        None => {
+            if registered_suite == KemSuiteId::XWing768
+                && submitted.encapsulation.len() == E2E_ENCAPSULATION_LEN
+            {
+                Ok(E2E_DEK_WRAP_ALG.to_owned())
+            } else if submitted.encapsulation.len()
+                == kem_suite(registered_suite).encapsulation_len()
+            {
+                Ok(registered_suite.crd3_wrap_alg().to_owned())
+            } else {
+                Err(ApiError::BadRequest)
+            }
+        }
+        Some(alg) if alg == E2E_DEK_WRAP_ALG => {
+            if registered_suite == KemSuiteId::XWing768
+                && submitted.encapsulation.len() == E2E_ENCAPSULATION_LEN
+            {
+                Ok(alg.to_owned())
+            } else {
+                Err(ApiError::BadRequest)
+            }
+        }
+        Some(alg) => {
+            let Some(suite) = KemSuiteId::from_crd3_wrap_alg(alg) else {
+                return Err(ApiError::BadRequest);
+            };
+            if suite != registered_suite
+                || submitted.encapsulation.len() != kem_suite(suite).encapsulation_len()
+            {
+                return Err(ApiError::BadRequest);
+            }
+            Ok(alg.to_owned())
+        }
     }
 }
 

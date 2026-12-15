@@ -275,10 +275,45 @@ impl CredentialsClient {
         &self,
         encapsulation_key: &[u8],
     ) -> Result<WorkspaceKey, ClientError> {
-        let body = serde_json::json!({ "encapsulation_key": STANDARD.encode(encapsulation_key) });
+        self.register_workspace_key_with_suite(encapsulation_key, "xwing-768")
+            .await
+    }
+
+    /// `POST /v1/workspace-keys`: register a workspace encapsulation key for
+    /// an explicit KEM suite (`xwing-768`, `x25519-mlkem1024`, or
+    /// `x25519-mlkem768-hqc192`).
+    pub async fn register_workspace_key_with_suite(
+        &self,
+        encapsulation_key: &[u8],
+        kem_suite: &str,
+    ) -> Result<WorkspaceKey, ClientError> {
+        let body = serde_json::json!({
+            "encapsulation_key": STANDARD.encode(encapsulation_key),
+            "kem_suite": kem_suite,
+        });
         self.send(
             self.http
                 .post(format!("{}/v1/workspace-keys", self.base))
+                .json(&body),
+            self.auth(),
+        )
+        .await
+    }
+
+    /// `POST /v1/workspace-keys/rotate`: rotate the active workspace
+    /// encapsulation key (for example, upgrading from CRD2 to CRD3).
+    pub async fn rotate_workspace_key(
+        &self,
+        encapsulation_key: &[u8],
+        kem_suite: &str,
+    ) -> Result<WorkspaceKey, ClientError> {
+        let body = serde_json::json!({
+            "encapsulation_key": STANDARD.encode(encapsulation_key),
+            "kem_suite": kem_suite,
+        });
+        self.send(
+            self.http
+                .post(format!("{}/v1/workspace-keys/rotate", self.base))
                 .json(&body),
             self.auth(),
         )
@@ -300,7 +335,26 @@ impl CredentialsClient {
         &self,
         upload: &E2eSecretUpload<'_>,
     ) -> Result<VersionCreated, ClientError> {
-        let body = serde_json::json!({
+        self.store_e2e_secret_with_alg(upload, None).await
+    }
+
+    /// `POST /v1/e2e-secrets`: store a CRD3-sealed secret with an explicit
+    /// `dek_wrap_alg` (e.g. `crd3-x25519-mlkem768-hqc192-aes-256-gcm-v1`).
+    pub async fn store_crd3_secret(
+        &self,
+        upload: &E2eSecretUpload<'_>,
+        dek_wrap_alg: &str,
+    ) -> Result<VersionCreated, ClientError> {
+        self.store_e2e_secret_with_alg(upload, Some(dek_wrap_alg))
+            .await
+    }
+
+    async fn store_e2e_secret_with_alg(
+        &self,
+        upload: &E2eSecretUpload<'_>,
+        dek_wrap_alg: Option<&str>,
+    ) -> Result<VersionCreated, ClientError> {
+        let mut body = serde_json::json!({
             "name": upload.name,
             "secret_id": upload.secret_id,
             "version_id": upload.version_id,
@@ -313,6 +367,9 @@ impl CredentialsClient {
             "plaintext_len": upload.plaintext_len,
             "policy": upload.policy,
         });
+        if let Some(alg) = dek_wrap_alg {
+            body["dek_wrap_alg"] = serde_json::Value::from(alg);
+        }
         self.send(
             self.http
                 .post(format!("{}/v1/e2e-secrets", self.base))
@@ -400,11 +457,29 @@ pub struct ControlPlaneKeys {
     pub keys: Vec<ControlPlaneKey>,
 }
 
+impl ControlPlaneKeys {
+    /// Locate the hybrid `Ed25519+ML-DSA-65` key used for release grants and
+    /// hybrid session tokens.
+    pub fn hybrid_grant_key(&self) -> Option<&ControlPlaneKey> {
+        self.keys.iter().find(|k| k.alg == "Ed25519+ML-DSA-65")
+    }
+
+    /// Locate the hash-based hybrid `Ed25519+SLH-DSA-SHAKE-128f` key used for
+    /// long-lived audit checkpoints.
+    pub fn root_checkpoint_key(&self) -> Option<&ControlPlaneKey> {
+        self.keys
+            .iter()
+            .find(|k| k.alg == "Ed25519+SLH-DSA-SHAKE-128f")
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ControlPlaneKey {
     pub kid: String,
     pub alg: String,
-    /// Standard base64 of the 32-byte Ed25519 public key.
+    #[serde(default)]
+    pub purpose: Option<String>,
+    /// Standard base64 of the public key bytes.
     pub public_key: String,
 }
 
@@ -420,13 +495,24 @@ impl ControlPlaneKey {
             .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
             .ok_or(ClientError::Decode)
     }
+
+    /// Decode variable-length public key bytes (e.g. `Ed25519+ML-DSA-65` or
+    /// `Ed25519+SLH-DSA-SHAKE-128f`).
+    pub fn raw_public_key_bytes(&self) -> Result<Vec<u8>, ClientError> {
+        STANDARD
+            .decode(&self.public_key)
+            .map_err(|_| ClientError::Decode)
+    }
 }
 
-/// Response of `GET` and `POST /v1/workspace-keys`. `encapsulation_key` is base64.
+/// Response of `GET`, `POST /v1/workspace-keys`, and `POST /v1/workspace-keys/rotate`.
+/// `encapsulation_key` is base64.
 #[derive(Debug, Deserialize)]
 pub struct WorkspaceKey {
     pub id: Uuid,
     pub encapsulation_key: String,
+    #[serde(default)]
+    pub kem_suite: Option<String>,
 }
 
 /// Delivery policy as the gateway accepts it.
@@ -496,6 +582,7 @@ mod tests {
         let key = ControlPlaneKey {
             kid: "cp-1".into(),
             alg: "EdDSA".into(),
+            purpose: Some("legacy_grant_and_token".into()),
             public_key: STANDARD.encode([5u8; 32]),
         };
         assert_eq!(key.public_key_bytes().unwrap(), [5u8; 32]);
@@ -506,6 +593,7 @@ mod tests {
         assert!(short.public_key_bytes().is_err());
         let other_alg = ControlPlaneKey {
             alg: "ES256".into(),
+            purpose: None,
             public_key: STANDARD.encode([5u8; 32]),
             kid: "cp-2".into(),
         };

@@ -145,6 +145,7 @@ async fn zero_knowledge_byos_failover_and_single_writer_oauth_renewal() {
                 dek_wrapped: primary_sealed.dek_wrapped.clone(),
                 encapsulation: primary_sealed.encapsulation.clone(),
                 plaintext_len: primary_sealed.plaintext_len,
+                dek_wrap_alg: None,
             },
         )
         .await
@@ -178,6 +179,7 @@ async fn zero_knowledge_byos_failover_and_single_writer_oauth_renewal() {
                 dek_wrapped: overflow_sealed.dek_wrapped,
                 encapsulation: overflow_sealed.encapsulation,
                 plaintext_len: overflow_sealed.plaintext_len,
+                dek_wrap_alg: None,
             },
         )
         .await
@@ -389,6 +391,7 @@ async fn zero_knowledge_byos_failover_and_single_writer_oauth_renewal() {
                 dek_wrapped: renewed.sealed.dek_wrapped,
                 encapsulation: renewed.sealed.encapsulation,
                 plaintext_len: renewed.sealed.plaintext_len,
+                dek_wrap_alg: None,
             },
         )
         .await

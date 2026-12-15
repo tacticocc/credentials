@@ -91,6 +91,7 @@ async fn production_releases_e2e_and_refuses_to_seal_plaintext() {
                 dek_wrapped: sealed.dek_wrapped,
                 encapsulation: sealed.encapsulation,
                 plaintext_len: sealed.plaintext_len,
+                dek_wrap_alg: None,
             },
         )
         .await

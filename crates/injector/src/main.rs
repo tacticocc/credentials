@@ -11,16 +11,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use credentials_crypto::E2E_ENCAPSULATION_KEY_LEN;
+use credentials_crypto::{SigSuiteId, E2E_ENCAPSULATION_KEY_LEN};
 use credentials_injector::{
     authorize_grant, deliver, grant_from_inject_response, import_dotenv, parse_delivery_intent,
-    submission_json, verify_grant, Delivered, ReplayCache, ReqwestTransport, SubmissionPolicy,
+    submission_json, verify_grant, verify_grant_hybrid, Delivered, ReplayCache, ReqwestTransport,
+    SubmissionPolicy,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const USAGE: &str = "usage:
-  credentials-injector deliver --key <decapsulation-key-file> --control-plane-key <file>
+  credentials-injector deliver --key <decapsulation-key-file>
+      (--control-plane-key <file> | --control-plane-pq-key <file>)
       --grant <file> --intent <customer-intent-file> [--body <file>]
       --state-dir <private-directory> --out <file>
   credentials-injector import-dotenv --env-file <file> --encapsulation-key <file>
@@ -128,7 +130,8 @@ impl Args {
 
 async fn run_deliver(mut args: Args) -> Result<(), Failure> {
     let key_path = args.required("--key")?;
-    let control_plane_path = args.required("--control-plane-key")?;
+    let control_plane_path = args.optional("--control-plane-key")?;
+    let control_plane_pq_path = args.optional("--control-plane-pq-key")?;
     let grant_path = args.required("--grant")?;
     let intent_path = args.required("--intent")?;
     let body_path = args.optional("--body")?;
@@ -136,7 +139,6 @@ async fn run_deliver(mut args: Args) -> Result<(), Failure> {
     let out_path = args.required("--out")?;
     args.finish()?;
 
-    let control_plane_key = read_control_plane_key(&control_plane_path)?;
     let grant = std::fs::read(&grant_path).map_err(|err| failed("reading the grant", err))?;
     let grant =
         grant_from_inject_response(&grant).map_err(|err| failed("reading the grant", err))?;
@@ -144,8 +146,19 @@ async fn run_deliver(mut args: Args) -> Result<(), Failure> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| failed("reading the clock", "time is before 1970"))?
         .as_secs();
-    let verified = verify_grant(&control_plane_key, &grant, now)
-        .map_err(|err| failed("verifying the grant", err))?;
+    let verified = match (control_plane_pq_path, control_plane_path) {
+        (Some(pq_path), _) => {
+            let pq_key = read_control_plane_pq_key(&pq_path)?;
+            verify_grant_hybrid(&pq_key, SigSuiteId::Ed25519MlDsa65, &grant, now)
+                .map_err(|err| failed("verifying the hybrid grant", err))?
+        }
+        (None, Some(ed_path)) => {
+            let control_plane_key = read_control_plane_key(&ed_path)?;
+            verify_grant(&control_plane_key, &grant, now)
+                .map_err(|err| failed("verifying the grant", err))?
+        }
+        (None, None) => return Err(Failure::Usage),
+    };
     let intent =
         std::fs::read(&intent_path).map_err(|err| failed("reading the customer intent", err))?;
     let intent = parse_delivery_intent(&intent)
@@ -185,15 +198,38 @@ async fn run_deliver(mut args: Args) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Raw 32-byte decapsulation key. The file contents are wiped after use.
-fn read_decapsulation_key(path: &str) -> Result<Zeroizing<[u8; 32]>, Failure> {
+/// Raw decapsulation key (32 bytes for `xwing-768`, 96 bytes for
+/// `x25519-mlkem1024`, 128 bytes for `x25519-mlkem768-hqc192`).
+/// The file contents are wiped after use.
+fn read_decapsulation_key(path: &str) -> Result<Zeroizing<Vec<u8>>, Failure> {
     let bytes = Zeroizing::new(std::fs::read(path).map_err(|err| failed("reading the key", err))?);
-    if bytes.len() != 32 {
-        return Err(failed("reading the key", "the key file must hold 32 bytes"));
+    if !matches!(bytes.len(), 32 | 96 | 128) {
+        return Err(failed(
+            "reading the key",
+            "the key file must hold 32, 96, or 128 bytes",
+        ));
     }
-    let mut key = Zeroizing::new([0u8; 32]);
-    key.copy_from_slice(&bytes);
-    Ok(key)
+    Ok(bytes)
+}
+
+/// Standard base64 of the hybrid `Ed25519+ML-DSA-65` key from `GET /v1/keys`.
+fn read_control_plane_pq_key(path: &str) -> Result<Vec<u8>, Failure> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| failed("reading the control-plane PQ key", err))?;
+    let bytes = STANDARD.decode(text.trim()).map_err(|_| {
+        failed(
+            "reading the control-plane PQ key",
+            "expected base64 of hybrid public key",
+        )
+    })?;
+    let expected = credentials_crypto::sig_suite(SigSuiteId::Ed25519MlDsa65).public_key_len();
+    if bytes.len() != expected {
+        return Err(failed(
+            "reading the control-plane PQ key",
+            format!("expected {expected} bytes"),
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Standard base64 of the 32-byte Ed25519 key from `GET /v1/keys`.

@@ -80,7 +80,7 @@ flowchart TB
 | Agent or runtime | **Implemented.** `credentials-client` can call a loopback dev gateway and can use TLS 1.3. Inject requests carry DPoP proofs. | Any runtime uses the same public API. The API names no one product. A stable documented surface is **planned (M2)**. TLS is **implemented**. |
 | Public API and control plane | **Implemented.** The dev gateway is one Axum process and can open `wrap_mode=gateway`. Loopback `POST /v1/workspaces` has no credential. The default issuer is `https://credentials.local/v1`. `Gateway::control_plane` uses `RejectingRootKeys` and does not open an e2e secret. | The control plane stores ciphertext, policy, tokens, and the audit log. It holds no key that opens a secret. Authenticated bootstrap is **planned (M2)**. A Tactico-hosted control plane is **planned (M5)**. There is no live hosted service. |
 | Gateway or injector | **Implemented.** Dev `Gateway::inject` unwraps the workspace KEK, opens a `wrap_mode=gateway` payload, and injects. Proxy is the public delivery mode. `credentials-injector` opens `wrap_mode=e2e`. | The injector is the production opener. An attested enclave is **not a live path**. The operator does not decrypt in production. |
-| Storage | **Implemented.** `SqlStore` uses SQLite for a local run and Postgres for production. `MemoryStore` remains for unit tests. An e2e row stores CRD2 ciphertext. The control plane does not open it. | The production control plane starts with `RejectingRootKeys`. |
+| Storage | **Implemented.** `SqlStore` uses SQLite for a local run and Postgres for production. `MemoryStore` remains for unit tests. An e2e row stores CRD2 or crypto-agile CRD3 ciphertext (including Lattice-Hedged `x25519-mlkem768-hqc192`). The control plane does not open it. | The production control plane starts with `RejectingRootKeys`. |
 | KMS or HSM | **Implemented** for the dev file and for memory keys. `DevFileRootKeys` writes a raw 32-byte tenant root key to `.credentials-dev-keys.json`. `CREDENTIALS_DEV_KEYS` overrides that path. Unix mode is `0600`. `MemoryRootKeys` holds that key in memory. `CREDENTIALS_ENV=production` rejects both. `credentials-edge` has Vault Transit and AWS KMS adapters. `Gateway::control_plane` does not call them. | Non-exportable signing keys in a cloud KMS are **planned (M4)**. PKCS#11 is later. The production control plane has no `Decrypt` on a key that wraps a secret data key. |
 | Audit log | **Implemented.** Each workspace has a hash chain. Each agent has a chain. The allow event is appended before decrypt. A failed append skips decrypt. The dev process signs the tip into a local `AuditAnchor`. `CREDENTIALS_ENV=production` rejects that dev anchor. A lagged anchor makes inject return 503 before decrypt. | A retention-locked object store is **planned (M5)**. The integration job puts one compliance-mode object in MinIO. It does not call AWS S3. Section 6 states the limit after the customer holds the key. |
 
@@ -113,7 +113,7 @@ It is not a cloud KMS and it is not an HSM.
 `SealedSecret` stores the payload ciphertext, the wrapped data key, both nonces, and the algorithm labels.
 Rows also store `wrap_mode` and `e2e_encapsulation`.
 `wrap_mode=gateway` is wrapped under the workspace KEK.
-`wrap_mode=e2e` is CRD2.
+`wrap_mode=e2e` is CRD2 (`xwing-768`) or crypto-agile CRD3 (`xwing-768`, `x25519-mlkem1024`, or Lattice-Hedged `x25519-mlkem768-hqc192`).
 The production control plane does not open an e2e row.
 
 ### CRD1 associated data
@@ -128,7 +128,7 @@ Data-key wrap associated data is 74 bytes and adds the KEK id and the KEK versio
 A swap of ciphertext or a wrapped data key across a workspace, a secret, or a version fails authentication.
 The known-answer vectors are in [ENCRYPTION.md](ENCRYPTION.md) section 5.
 `crates/crypto/src/aad.rs` tests them.
-E2e rows use magic `CRD2`.
+E2e rows use magic `CRD2` (legacy X-Wing) or `CRD3` (crypto-agile, binding the 2-byte `kem_suite_id` in both payload and DEK AAD). Release grants carry hybrid `Ed25519+ML-DSA-65` signatures (`grant_pq_signature`) alongside legacy Ed25519, and audit checkpoints carry hash-based hybrid `Ed25519+SLH-DSA-SHAKE-128f` signatures (`pq_signature`).
 
 ### Rotation by rewrapping
 

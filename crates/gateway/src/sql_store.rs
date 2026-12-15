@@ -22,9 +22,9 @@ use uuid::Uuid;
 use crate::audit::{commit_event, AuditDraft, AuditRecord, AuditValue};
 use crate::policy::DeliveryPolicy;
 use crate::store::{
-    ensure_recipient, ensure_stored, AgentRow, ByosSeatRow, ByosSeatUpdate, CheckpointRow, KekRow,
-    RecipientRow, RewrapJobRow, SecretRow, SessionRow, Store, VersionRow, WorkspaceKeyRow,
-    WorkspaceRow, WrapMode,
+    ensure_recipient, ensure_stored, ensure_workspace_key, AgentRow, ByosSeatRow, ByosSeatUpdate,
+    CheckpointRow, KekRow, RecipientRow, RewrapJobRow, SecretRow, SessionRow, Store, VersionRow,
+    WorkspaceKeyRow, WorkspaceRow, WrapMode,
 };
 use crate::ApiError;
 
@@ -1192,7 +1192,7 @@ impl Store for SqlStore {
     async fn insert_checkpoint(&self, row: CheckpointRow) -> Result<(), ApiError> {
         on_pool!(
             self,
-            "INSERT INTO audit_checkpoints (workspace_id, seq, tip_hash, kid, signature, anchored_at) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO audit_checkpoints (workspace_id, seq, tip_hash, kid, signature, anchored_at, pq_alg, pq_signature) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             |db, q| {
                 sqlx::query(q)
                     .bind(row.workspace_id)
@@ -1201,6 +1201,8 @@ impl Store for SqlStore {
                     .bind(&row.kid)
                     .bind(row.signature.as_slice())
                     .bind(row.anchored_at.map(i64_from).transpose()?)
+                    .bind(&row.pq_alg)
+                    .bind(row.pq_signature.as_deref())
                     .execute(db)
                     .await
                     .map_err(map_db)?;
@@ -1215,7 +1217,7 @@ impl Store for SqlStore {
     ) -> Result<Option<CheckpointRow>, ApiError> {
         on_pool!(
             self,
-            "SELECT workspace_id, seq, tip_hash, kid, signature, anchored_at FROM audit_checkpoints WHERE workspace_id = ? ORDER BY seq DESC LIMIT 1",
+            "SELECT workspace_id, seq, tip_hash, kid, signature, anchored_at, pq_alg, pq_signature FROM audit_checkpoints WHERE workspace_id = ? ORDER BY seq DESC LIMIT 1",
             |db, q| {
                 let row = sqlx::query(q)
                     .bind(workspace_id)
@@ -1233,6 +1235,8 @@ impl Store for SqlStore {
                     kid: row.try_get("kid").map_err(map_db)?,
                     signature: row.try_get("signature").map_err(map_db)?,
                     anchored_at: anchored.map(u64_from).transpose()?,
+                    pq_alg: row.try_get("pq_alg").map_err(map_db)?,
+                    pq_signature: row.try_get("pq_signature").map_err(map_db)?,
                 }))
             }
         )
@@ -1281,19 +1285,68 @@ impl Store for SqlStore {
     }
 
     async fn insert_workspace_key(&self, row: WorkspaceKeyRow) -> Result<(), ApiError> {
-        if row.encapsulation_key.len() != credentials_crypto::E2E_ENCAPSULATION_KEY_LEN {
-            return Err(ApiError::BadRequest);
-        }
+        ensure_workspace_key(&row)?;
         let created = now_nanos();
         let mut tx = self.begin().await?;
         on_tx!(
             &mut tx,
-            "INSERT INTO workspace_keys (id, workspace_id, encapsulation_key, created_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO workspace_keys (id, workspace_id, encapsulation_key, kem_suite, created_at) VALUES (?, ?, ?, ?, ?)",
             |db, q| {
                 sqlx::query(q)
                     .bind(row.id)
                     .bind(row.workspace_id)
                     .bind(row.encapsulation_key.as_slice())
+                    .bind(&row.kem_suite)
+                    .bind(created)
+                    .execute(&mut **db)
+                    .await
+                    .map_err(map_db)?;
+            }
+        );
+        on_tx!(
+            &mut tx,
+            "UPDATE workspaces SET has_customer_key = ? WHERE id = ?",
+            |db, q| {
+                sqlx::query(q)
+                    .bind(true)
+                    .bind(row.workspace_id)
+                    .execute(&mut **db)
+                    .await
+                    .map_err(map_db)?;
+            }
+        );
+        commit(tx).await
+    }
+
+    async fn rotate_workspace_key(
+        &self,
+        row: WorkspaceKeyRow,
+        audit: AuditDraft,
+    ) -> Result<(), ApiError> {
+        ensure_workspace_key(&row)?;
+        let created = now_nanos();
+        let mut tx = self.begin().await?;
+        append_tx(&mut tx, audit).await?;
+        on_tx!(
+            &mut tx,
+            "DELETE FROM workspace_keys WHERE workspace_id = ?",
+            |db, q| {
+                sqlx::query(q)
+                    .bind(row.workspace_id)
+                    .execute(&mut **db)
+                    .await
+                    .map_err(map_db)?;
+            }
+        );
+        on_tx!(
+            &mut tx,
+            "INSERT INTO workspace_keys (id, workspace_id, encapsulation_key, kem_suite, created_at) VALUES (?, ?, ?, ?, ?)",
+            |db, q| {
+                sqlx::query(q)
+                    .bind(row.id)
+                    .bind(row.workspace_id)
+                    .bind(row.encapsulation_key.as_slice())
+                    .bind(&row.kem_suite)
                     .bind(created)
                     .execute(&mut **db)
                     .await
@@ -1318,7 +1371,7 @@ impl Store for SqlStore {
     async fn workspace_key(&self, workspace_id: Uuid) -> Result<WorkspaceKeyRow, ApiError> {
         on_pool!(
             self,
-            "SELECT id, workspace_id, encapsulation_key FROM workspace_keys WHERE workspace_id = ?",
+            "SELECT id, workspace_id, encapsulation_key, kem_suite FROM workspace_keys WHERE workspace_id = ?",
             |db, q| {
                 let row = sqlx::query(q)
                     .bind(workspace_id)
@@ -1330,6 +1383,7 @@ impl Store for SqlStore {
                     id: row.try_get("id").map_err(map_db)?,
                     workspace_id: row.try_get("workspace_id").map_err(map_db)?,
                     encapsulation_key: row.try_get("encapsulation_key").map_err(map_db)?,
+                    kem_suite: row.try_get("kem_suite").map_err(map_db)?,
                 })
             }
         )
@@ -1340,7 +1394,7 @@ impl Store for SqlStore {
         let created = now_nanos();
         on_pool!(
             self,
-            "INSERT INTO recovery_recipients (id, workspace_id, kind, encapsulation_key, encapsulation, prf_salt, kdf_params, wrap_nonce, wrapped_key, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO recovery_recipients (id, workspace_id, kind, encapsulation_key, encapsulation, prf_salt, kdf_params, wrap_nonce, wrapped_key, created_at, revoked_at, kem_suite) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             |db, q| {
                 sqlx::query(q)
                     .bind(row.id)
@@ -1354,6 +1408,7 @@ impl Store for SqlStore {
                     .bind(row.wrapped_key.as_slice())
                     .bind(created)
                     .bind(row.revoked_at.map(|at| i64::try_from(at).unwrap_or(0)))
+                    .bind(&row.kem_suite)
                     .execute(db)
                     .await
                     .map_err(map_db)?;
@@ -1365,7 +1420,7 @@ impl Store for SqlStore {
     async fn list_recipients(&self, workspace_id: Uuid) -> Result<Vec<RecipientRow>, ApiError> {
         on_pool!(
             self,
-            "SELECT id, workspace_id, kind, encapsulation_key, encapsulation, prf_salt, kdf_params, wrap_nonce, wrapped_key, revoked_at FROM recovery_recipients WHERE workspace_id = ?",
+            "SELECT id, workspace_id, kind, encapsulation_key, encapsulation, prf_salt, kdf_params, wrap_nonce, wrapped_key, revoked_at, kem_suite FROM recovery_recipients WHERE workspace_id = ?",
             |db, q| {
                 let rows = sqlx::query(q)
                     .bind(workspace_id)
@@ -1386,6 +1441,7 @@ impl Store for SqlStore {
                             wrap_nonce: row.try_get("wrap_nonce").map_err(map_db)?,
                             wrapped_key: row.try_get("wrapped_key").map_err(map_db)?,
                             revoked_at: revoked.map(u64_from).transpose()?,
+                            kem_suite: row.try_get("kem_suite").map_err(map_db)?,
                         })
                     })
                     .collect()

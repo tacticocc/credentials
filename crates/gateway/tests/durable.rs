@@ -2,10 +2,12 @@
 
 use std::sync::Arc;
 
-use credentials_crypto::{DevFileRootKeys, DevPolicy};
+use credentials_crypto::{
+    kem_suite, sig_suite, DevFileRootKeys, DevPolicy, KemSuiteId, SigSuiteId,
+};
 use credentials_gateway::{
-    generate_dpop, verify_chain, Clock, CreateByosSeat, Delivery, DeliveryPolicy, DevSigner,
-    Gateway, InjectRequest, Now, SqlStore,
+    checkpoint_message, generate_dpop, verify_chain, Clock, CreateByosSeat, Delivery,
+    DeliveryPolicy, DevSigner, Gateway, InjectRequest, Now, SqlStore,
 };
 use uuid::Uuid;
 
@@ -88,6 +90,18 @@ async fn round_trip(database_url: &str, dir: &std::path::Path) {
         )
         .await
         .unwrap();
+    let crd3_pair = kem_suite(KemSuiteId::X25519MlKem768Hqc192)
+        .generate_keypair()
+        .unwrap();
+    let crd3_key_id = gateway
+        .register_workspace_key_with_suite(
+            &created.credential,
+            &crd3_pair.encapsulation_key,
+            "x25519-mlkem768-hqc192",
+        )
+        .await
+        .unwrap();
+    gateway.shutdown().await.unwrap();
     drop(gateway);
 
     let signer = DevSigner::load_or_create(&signer_path, DevPolicy { allow_dev: true }).unwrap();
@@ -145,6 +159,36 @@ async fn round_trip(database_url: &str, dir: &std::path::Path) {
         .await
         .unwrap_err();
     assert_eq!(conflict.code(), "conflict");
+
+    // Migration 0007: workspace_keys.kem_suite and hybrid PQ audit checkpoint
+    // survive process restart across SQLite and Postgres.
+    let persisted_key = gateway.registered_key(&created.credential).await.unwrap();
+    assert_eq!(persisted_key.id, crd3_key_id);
+    assert_eq!(persisted_key.kem_suite, "x25519-mlkem768-hqc192");
+    assert_eq!(persisted_key.encapsulation_key, crd3_pair.encapsulation_key);
+
+    let checkpoint = gateway
+        .latest_checkpoint(&created.credential)
+        .await
+        .unwrap()
+        .expect("checkpoint published before restart");
+    assert_eq!(
+        checkpoint.pq_alg.as_deref(),
+        Some(SigSuiteId::Ed25519SlhDsaShake128f.as_str())
+    );
+    let pq_sig = checkpoint
+        .pq_signature
+        .as_deref()
+        .expect("hybrid PQ checkpoint signature persisted");
+    let (_, _, root_pq_pk) = gateway.hybrid_signing_keys();
+    let msg = checkpoint_message(
+        checkpoint.workspace_id,
+        checkpoint.seq,
+        &checkpoint.tip_hash,
+    );
+    sig_suite(SigSuiteId::Ed25519SlhDsaShake128f)
+        .verify(root_pq_pk, &msg, pq_sig)
+        .expect("persisted SLH-DSA hybrid checkpoint signature verifies after restart");
 }
 
 #[tokio::test]

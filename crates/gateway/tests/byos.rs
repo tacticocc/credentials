@@ -399,6 +399,7 @@ async fn http_seats_endpoint_is_metadata_only_and_enforces_single_writer_renewal
                 dek_wrapped: sealed_v1.dek_wrapped,
                 encapsulation: sealed_v1.encapsulation,
                 plaintext_len: sealed_v1.plaintext_len,
+                dek_wrap_alg: None,
             },
         )
         .await

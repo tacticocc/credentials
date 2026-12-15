@@ -28,4 +28,8 @@ pub enum CryptoError {
     Hybrid,
     #[error("key derivation failed")]
     Kdf,
+    #[error("signature verification or generation failed")]
+    Signature,
+    #[error("the cryptographic suite is not supported")]
+    UnsupportedSuite,
 }
