@@ -74,6 +74,14 @@ Pass one stable private directory as `--state-dir` to every injector process in 
 | `POST` | `/v1/kek/rotate` | workspace credential |
 | `POST` | `/v1/workspaces/{id}/deletion` | workspace credential |
 | `POST` | `/v1/workspaces/{id}/deletion/cancel` | workspace credential |
+| `GET` | `/v1/byos/seats` | workspace credential; metadata only, zero secrets |
+| `POST` | `/v1/byos/seats` | workspace credential |
+| `POST` | `/v1/byos/seats/{id}/update` | workspace credential |
+| `POST` | `/v1/byos/seats/{id}/cooldown` | workspace credential, or scoped agent token + DPoP |
+| `POST` | `/v1/byos/seats/{id}/delete` | workspace credential |
+| `POST` | `/v1/byos/seats/{id}/renewal/acquire` | workspace credential; single-writer lease + fence |
+| `POST` | `/v1/byos/seats/{id}/renewal/commit` | workspace credential; E2E ciphertext only + fence |
+| `POST` | `/v1/byos/inject` | agent token and DPoP |
 
 `{name}` can contain slashes. Example: `prod/openai/api_key`.
 
@@ -84,3 +92,13 @@ Pass one stable private directory as `--state-dir` to every injector process in 
 `POST /v1/workspaces/{id}/deletion` revokes every session. The production control plane keeps the ciphertext for 7 days and then deletes it. Cancel inside that window restores the workspace. The dev gateway deletes the secret rows at once and schedules the root key for destruction.
 
 A disabled secret fails inject before a key unwrap. The ciphertext remains until you delete the secret or the workspace.
+
+## BYOS seat pools and single-writer OAuth renewal
+
+BYOS seats group stacked subscriptions by `provider` and ascending `priority` (for example `Claude Max · Primary` at priority `0`, `Claude Max · Overflow` at priority `1`, plus cross-provider fallbacks such as `openai` or `google`). Each seat references an existing secret in the same workspace. In production (`wrap_mode = e2e`), the secret holds CRD2 ciphertext sealed to the customer X-Wing key; the control plane stores only metadata, failover order, cooldown timers, and renewal leases.
+
+Local-only providers (`antigravity`, `agy`, `google-antigravity`, `acp`, `local`) are rejected by both seat registration and `POST /v1/byos/inject` so personal local sign-in stays strictly sandbox-local.
+
+- `GET /v1/byos/seats` (optional `?provider=...`) returns metadata only: `id`, `provider`, `label`, `plan`, `account_hint`, `secret_name`, `priority`, `enabled`, `status` (`ready`, `cooldown`, `disabled`, `renewal_required`), `cooldown_until`, `cooldown_reason`, `token_expires_at`, `renewal_in_progress`, and `renewal_lease_until`. No token or secret bytes are ever returned.
+- `POST /v1/byos/inject` selects the highest-priority enabled, non-cooled-down seat across `provider` and optional `fallback_providers` whose secret policy and agent scope allow the request, returning `{ seat_id, provider, secret_name, failover_depth, renewal_recommended, upstream_status, body }`. In `wrap_mode = e2e`, `body` is base64 of the signed single-use release grant + ciphertext for `credentials-injector`. In dev `wrap_mode = gateway`, an upstream `429` automatically cools down the seat and fails over to the next eligible seat.
+- Single-writer OAuth renewal keeps rotating refresh tokens race-free without exposing plaintext to the control plane: a customer injector acquires an exclusive lease via `POST /v1/byos/seats/{id}/renewal/acquire` (returning a monotonic `fence`; concurrent callers receive `409 Conflict`), rotates the token locally with `credentials_injector::renew_e2e_oauth_seat` (X-Wing decapsulate, HTTPS refresh, X-Wing re-seal), and commits the new CRD2 ciphertext version via `POST /v1/byos/seats/{id}/renewal/commit` under that `fence` (stale fences receive `409 Conflict`).

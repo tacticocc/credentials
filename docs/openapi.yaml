@@ -184,6 +184,118 @@ paths:
       responses:
         "200":
           description: The Ed25519 public key that signs tokens, audit checkpoints, and end-to-end grants.
+  /v1/byos/seats:
+    get:
+      operationId: listByosSeats
+      security:
+        - workspaceCredential: []
+      parameters:
+        - name: provider
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Metadata-only seat pool list (id, provider, label, plan, account_hint, enabled, status, cooldown_until, renewal state). Never returns secrets.
+    post:
+      operationId: createByosSeat
+      security:
+        - workspaceCredential: []
+      responses:
+        "200":
+          description: Created BYOS seat metadata. Rejects local-only providers (antigravity, agy, acp, local).
+        "409":
+          description: A seat already references that secret_name in this workspace.
+  /v1/byos/seats/{id}/update:
+    post:
+      operationId: updateByosSeat
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      security:
+        - workspaceCredential: []
+      responses:
+        "200":
+          description: Updated BYOS seat metadata.
+  /v1/byos/seats/{id}/cooldown:
+    post:
+      operationId: cooldownByosSeat
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      security:
+        - workspaceCredential: []
+        - agentToken: []
+      responses:
+        "200":
+          description: Updated BYOS seat cooldown state.
+  /v1/byos/seats/{id}/delete:
+    post:
+      operationId: deleteByosSeat
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      security:
+        - workspaceCredential: []
+      responses:
+        "204":
+          description: Seat metadata deleted.
+  /v1/byos/seats/{id}/renewal/acquire:
+    post:
+      operationId: acquireByosRenewalLease
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      security:
+        - workspaceCredential: []
+      responses:
+        "200":
+          description: Exclusive time-bounded single-writer renewal lease with monotonic fence.
+        "409":
+          description: Another writer currently holds an active renewal lease.
+  /v1/byos/seats/{id}/renewal/commit:
+    post:
+      operationId: commitByosRenewal
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      security:
+        - workspaceCredential: []
+      responses:
+        "200":
+          description: Atomically stores the new E2E ciphertext version under the active fence and clears cooldown/lease state.
+        "409":
+          description: Lease expired or fence is stale.
+  /v1/byos/inject:
+    post:
+      operationId: byosInject
+      security:
+        - agentToken: []
+      responses:
+        "200":
+          description: Seat-routed inject response (or signed E2E grant) with seat_id, provider, secret_name, failover_depth, and renewal_recommended.
+        "503":
+          description: No healthy seat is available for the requested provider and fallbacks.
 components:
   securitySchemes:
     workspaceCredential:

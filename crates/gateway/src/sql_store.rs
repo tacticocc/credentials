@@ -22,8 +22,9 @@ use uuid::Uuid;
 use crate::audit::{commit_event, AuditDraft, AuditRecord, AuditValue};
 use crate::policy::DeliveryPolicy;
 use crate::store::{
-    ensure_recipient, ensure_stored, AgentRow, CheckpointRow, KekRow, RecipientRow, RewrapJobRow,
-    SecretRow, SessionRow, Store, VersionRow, WorkspaceKeyRow, WorkspaceRow, WrapMode,
+    ensure_recipient, ensure_stored, AgentRow, ByosSeatRow, ByosSeatUpdate, CheckpointRow, KekRow,
+    RecipientRow, RewrapJobRow, SecretRow, SessionRow, Store, VersionRow, WorkspaceKeyRow,
+    WorkspaceRow, WrapMode,
 };
 use crate::ApiError;
 
@@ -58,6 +59,38 @@ macro_rules! on_tx {
                 $body
             }
         }
+    }};
+}
+
+macro_rules! byos_seat_from {
+    ($row:expr) => {{
+        let priority: i32 = $row.try_get("priority").map_err(map_db)?;
+        let cooldown_until: Option<i64> = $row.try_get("cooldown_until").map_err(map_db)?;
+        let token_expires_at: Option<i64> = $row.try_get("token_expires_at").map_err(map_db)?;
+        let renewal_lease_until: Option<i64> =
+            $row.try_get("renewal_lease_until").map_err(map_db)?;
+        let renewal_fence: i64 = $row.try_get("renewal_fence").map_err(map_db)?;
+        let created_at: i64 = $row.try_get("created_at").map_err(map_db)?;
+        let updated_at: i64 = $row.try_get("updated_at").map_err(map_db)?;
+        Ok(ByosSeatRow {
+            id: $row.try_get("id").map_err(map_db)?,
+            workspace_id: $row.try_get("workspace_id").map_err(map_db)?,
+            provider: $row.try_get("provider").map_err(map_db)?,
+            label: $row.try_get("label").map_err(map_db)?,
+            plan: $row.try_get("plan").map_err(map_db)?,
+            account_hint: $row.try_get("account_hint").map_err(map_db)?,
+            secret_name: $row.try_get("secret_name").map_err(map_db)?,
+            priority: u32::try_from(priority).map_err(|_| ApiError::StoreUnavailable)?,
+            enabled: $row.try_get("enabled").map_err(map_db)?,
+            cooldown_until: cooldown_until.map(u64_from).transpose()?,
+            cooldown_reason: $row.try_get("cooldown_reason").map_err(map_db)?,
+            token_expires_at: token_expires_at.map(u64_from).transpose()?,
+            renewal_lease_owner: $row.try_get("renewal_lease_owner").map_err(map_db)?,
+            renewal_lease_until: renewal_lease_until.map(u64_from).transpose()?,
+            renewal_fence: u64_from(renewal_fence)?,
+            created_at: u64_from(created_at)?,
+            updated_at: u64_from(updated_at)?,
+        })
     }};
 }
 
@@ -1066,6 +1099,7 @@ impl Store for SqlStore {
     async fn delete_secret_material(&self, workspace_id: Uuid) -> Result<(), ApiError> {
         let mut tx = self.begin().await?;
         for sql in [
+            "DELETE FROM byos_seats WHERE workspace_id = ?",
             "DELETE FROM secret_versions WHERE workspace_id = ?",
             "DELETE FROM secret_delivery_policies WHERE secret_id IN (SELECT id FROM secrets WHERE workspace_id = ?)",
             "DELETE FROM secrets WHERE workspace_id = ?",
@@ -1550,6 +1584,321 @@ impl Store for SqlStore {
                     .collect()
             }
         )
+    }
+
+    async fn insert_byos_seat(&self, row: ByosSeatRow, audit: AuditDraft) -> Result<(), ApiError> {
+        let priority = i32::try_from(row.priority).map_err(|_| ApiError::BadRequest)?;
+        let mut tx = self.begin().await?;
+        append_tx(&mut tx, audit).await?;
+        on_tx!(
+            &mut tx,
+            "INSERT INTO byos_seats (id, workspace_id, provider, label, plan, account_hint, secret_name, priority, enabled, cooldown_until, cooldown_reason, token_expires_at, renewal_lease_owner, renewal_lease_until, renewal_fence, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            |db, q| {
+                sqlx::query(q)
+                    .bind(row.id)
+                    .bind(row.workspace_id)
+                    .bind(&row.provider)
+                    .bind(&row.label)
+                    .bind(&row.plan)
+                    .bind(&row.account_hint)
+                    .bind(&row.secret_name)
+                    .bind(priority)
+                    .bind(row.enabled)
+                    .bind(row.cooldown_until.map(i64_from).transpose()?)
+                    .bind(&row.cooldown_reason)
+                    .bind(row.token_expires_at.map(i64_from).transpose()?)
+                    .bind(&row.renewal_lease_owner)
+                    .bind(row.renewal_lease_until.map(i64_from).transpose()?)
+                    .bind(i64_from(row.renewal_fence)?)
+                    .bind(i64_from(row.created_at)?)
+                    .bind(i64_from(row.updated_at)?)
+                    .execute(&mut **db)
+                    .await
+                    .map_err(map_db_conflict)?;
+            }
+        );
+        commit(tx).await
+    }
+
+    async fn byos_seat(&self, workspace_id: Uuid, id: Uuid) -> Result<ByosSeatRow, ApiError> {
+        on_pool!(
+            self,
+            &format!("{BYOS_SEAT_COLS} WHERE workspace_id = ? AND id = ?"),
+            |db, q| {
+                let row = sqlx::query(q)
+                    .bind(workspace_id)
+                    .bind(id)
+                    .fetch_optional(db)
+                    .await
+                    .map_err(map_db)?;
+                match row {
+                    Some(row) => byos_seat_from!(&row),
+                    None => Err(ApiError::NotFound),
+                }
+            }
+        )
+    }
+
+    async fn list_byos_seats(
+        &self,
+        workspace_id: Uuid,
+        provider: Option<&str>,
+    ) -> Result<Vec<ByosSeatRow>, ApiError> {
+        match provider {
+            Some(provider) => on_pool!(
+                self,
+                &format!(
+                    "{BYOS_SEAT_COLS} WHERE workspace_id = ? AND provider = ? ORDER BY provider ASC, priority ASC, id ASC"
+                ),
+                |db, q| {
+                    let rows = sqlx::query(q)
+                        .bind(workspace_id)
+                        .bind(provider)
+                        .fetch_all(db)
+                        .await
+                        .map_err(map_db)?;
+                    rows.iter().map(|row| byos_seat_from!(row)).collect()
+                }
+            ),
+            None => on_pool!(
+                self,
+                &format!(
+                    "{BYOS_SEAT_COLS} WHERE workspace_id = ? ORDER BY provider ASC, priority ASC, id ASC"
+                ),
+                |db, q| {
+                    let rows = sqlx::query(q)
+                        .bind(workspace_id)
+                        .fetch_all(db)
+                        .await
+                        .map_err(map_db)?;
+                    rows.iter().map(|row| byos_seat_from!(row)).collect()
+                }
+            ),
+        }
+    }
+
+    async fn update_byos_seat(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        update: ByosSeatUpdate,
+        now: u64,
+        audit: AuditDraft,
+    ) -> Result<ByosSeatRow, ApiError> {
+        let mut tx = self.begin().await?;
+        let mut seat = load_byos_seat_tx(&mut tx, workspace_id, id).await?;
+        if let Some(label) = update.label {
+            seat.label = label;
+        }
+        if let Some(plan) = update.plan {
+            seat.plan = plan;
+        }
+        if let Some(account_hint) = update.account_hint {
+            seat.account_hint = account_hint;
+        }
+        if let Some(priority) = update.priority {
+            seat.priority = priority;
+        }
+        if let Some(enabled) = update.enabled {
+            seat.enabled = enabled;
+        }
+        seat.updated_at = now;
+        let priority = i32::try_from(seat.priority).map_err(|_| ApiError::BadRequest)?;
+        on_tx!(
+            &mut tx,
+            "UPDATE byos_seats SET label = ?, plan = ?, account_hint = ?, priority = ?, enabled = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+            |db, q| {
+                sqlx::query(q)
+                    .bind(&seat.label)
+                    .bind(&seat.plan)
+                    .bind(&seat.account_hint)
+                    .bind(priority)
+                    .bind(seat.enabled)
+                    .bind(i64_from(seat.updated_at)?)
+                    .bind(workspace_id)
+                    .bind(id)
+                    .execute(&mut **db)
+                    .await
+                    .map_err(map_db)?;
+            }
+        );
+        append_tx(&mut tx, audit).await?;
+        commit(tx).await?;
+        Ok(seat)
+    }
+
+    async fn set_byos_seat_cooldown(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        cooldown_until: Option<u64>,
+        cooldown_reason: Option<String>,
+        now: u64,
+        audit: AuditDraft,
+    ) -> Result<ByosSeatRow, ApiError> {
+        let mut tx = self.begin().await?;
+        let mut seat = load_byos_seat_tx(&mut tx, workspace_id, id).await?;
+        seat.cooldown_until = cooldown_until;
+        seat.cooldown_reason = cooldown_reason;
+        seat.updated_at = now;
+        on_tx!(
+            &mut tx,
+            "UPDATE byos_seats SET cooldown_until = ?, cooldown_reason = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+            |db, q| {
+                sqlx::query(q)
+                    .bind(seat.cooldown_until.map(i64_from).transpose()?)
+                    .bind(&seat.cooldown_reason)
+                    .bind(i64_from(seat.updated_at)?)
+                    .bind(workspace_id)
+                    .bind(id)
+                    .execute(&mut **db)
+                    .await
+                    .map_err(map_db)?;
+            }
+        );
+        append_tx(&mut tx, audit).await?;
+        commit(tx).await?;
+        Ok(seat)
+    }
+
+    async fn delete_byos_seat(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        audit: AuditDraft,
+    ) -> Result<(), ApiError> {
+        let mut tx = self.begin().await?;
+        let deleted = on_tx!(
+            &mut tx,
+            "DELETE FROM byos_seats WHERE workspace_id = ? AND id = ?",
+            |db, q| {
+                sqlx::query(q)
+                    .bind(workspace_id)
+                    .bind(id)
+                    .execute(&mut **db)
+                    .await
+                    .map_err(map_db)?
+                    .rows_affected()
+            }
+        );
+        if deleted == 0 {
+            return Err(ApiError::NotFound);
+        }
+        append_tx(&mut tx, audit).await?;
+        commit(tx).await
+    }
+
+    async fn acquire_byos_renewal_lease(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        owner: &str,
+        now: u64,
+        lease_until: u64,
+        audit: AuditDraft,
+    ) -> Result<ByosSeatRow, ApiError> {
+        let mut tx = self.begin().await?;
+        let _ = load_byos_seat_tx(&mut tx, workspace_id, id).await?;
+        let changed = on_tx!(
+            &mut tx,
+            "UPDATE byos_seats SET renewal_lease_owner = ?, renewal_lease_until = ?, renewal_fence = renewal_fence + 1, updated_at = ? WHERE workspace_id = ? AND id = ? AND (renewal_lease_until IS NULL OR renewal_lease_until <= ?)",
+            |db, q| {
+                sqlx::query(q)
+                    .bind(owner)
+                    .bind(i64_from(lease_until)?)
+                    .bind(i64_from(now)?)
+                    .bind(workspace_id)
+                    .bind(id)
+                    .bind(i64_from(now)?)
+                    .execute(&mut **db)
+                    .await
+                    .map_err(map_db)?
+                    .rows_affected()
+            }
+        );
+        if changed == 0 {
+            return Err(ApiError::Conflict);
+        }
+        append_tx(&mut tx, audit).await?;
+        let seat = load_byos_seat_tx(&mut tx, workspace_id, id).await?;
+        commit(tx).await?;
+        Ok(seat)
+    }
+
+    async fn commit_byos_renewal(
+        &self,
+        workspace_id: Uuid,
+        seat_id: Uuid,
+        fence: u64,
+        now: u64,
+        token_expires_at: Option<u64>,
+        version: VersionRow,
+        audit: AuditDraft,
+    ) -> Result<ByosSeatRow, ApiError> {
+        ensure_stored(&version)?;
+        let mut tx = self.begin().await?;
+        let _ = load_byos_seat_tx(&mut tx, workspace_id, seat_id).await?;
+        let changed = on_tx!(
+            &mut tx,
+            "UPDATE byos_seats SET token_expires_at = ?, cooldown_until = NULL, cooldown_reason = NULL, renewal_lease_owner = NULL, renewal_lease_until = NULL, updated_at = ? WHERE workspace_id = ? AND id = ? AND renewal_fence = ? AND renewal_lease_until IS NOT NULL AND renewal_lease_until > ?",
+            |db, q| {
+                sqlx::query(q)
+                    .bind(token_expires_at.map(i64_from).transpose()?)
+                    .bind(i64_from(now)?)
+                    .bind(workspace_id)
+                    .bind(seat_id)
+                    .bind(i64_from(fence)?)
+                    .bind(i64_from(now)?)
+                    .execute(&mut **db)
+                    .await
+                    .map_err(map_db)?
+                    .rows_affected()
+            }
+        );
+        if changed == 0 {
+            return Err(ApiError::Conflict);
+        }
+        append_tx(&mut tx, audit).await?;
+        insert_version_tx(&mut tx, &version, now_nanos()).await?;
+        let seat = load_byos_seat_tx(&mut tx, workspace_id, seat_id).await?;
+        commit(tx).await?;
+        Ok(seat)
+    }
+}
+
+const BYOS_SEAT_COLS: &str = "SELECT id, workspace_id, provider, label, plan, account_hint, secret_name, priority, enabled, cooldown_until, cooldown_reason, token_expires_at, renewal_lease_owner, renewal_lease_until, renewal_fence, created_at, updated_at FROM byos_seats";
+
+async fn load_byos_seat_tx(
+    tx: &mut SqlTx<'_>,
+    workspace_id: Uuid,
+    id: Uuid,
+) -> Result<ByosSeatRow, ApiError> {
+    on_tx!(
+        tx,
+        &format!("{BYOS_SEAT_COLS} WHERE workspace_id = ? AND id = ?"),
+        |db, q| {
+            let row = sqlx::query(q)
+                .bind(workspace_id)
+                .bind(id)
+                .fetch_optional(&mut **db)
+                .await
+                .map_err(map_db)?;
+            match row {
+                Some(row) => byos_seat_from!(&row),
+                None => Err(ApiError::NotFound),
+            }
+        }
+    )
+}
+
+fn map_db_conflict(err: sqlx::Error) -> ApiError {
+    if err
+        .as_database_error()
+        .is_some_and(|db| db.is_unique_violation())
+    {
+        ApiError::Conflict
+    } else {
+        map_db(err)
     }
 }
 

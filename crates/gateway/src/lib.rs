@@ -13,6 +13,7 @@
 mod anchor;
 mod audit;
 mod b64;
+mod byos;
 mod dpop;
 mod error;
 mod http;
@@ -33,6 +34,11 @@ mod upstream;
 
 pub use anchor::{checkpoint_message, AuditAnchor, DevFileAnchor, FileAnchor, MemoryAnchor};
 pub use audit::{verify_chain, AuditRecord};
+pub use byos::{
+    renewal_in_progress, renewal_recommended, seat_status, validate_byos_provider,
+    DEFAULT_RATE_LIMIT_COOLDOWN_SECS, LOCAL_ONLY_PROVIDERS, MAX_COOLDOWN_SECS,
+    RENEWAL_LEASE_DEFAULT_SECS, RENEWAL_LEASE_MAX_SECS, RENEWAL_RECOMMEND_LEAD_SECS,
+};
 pub use error::ApiError;
 pub use http::{router, router_local, router_tls, router_with_bootstrap, router_with_login};
 #[cfg(unix)]
@@ -41,12 +47,13 @@ pub use login::LoginHub;
 pub use policy::{Delivery, DeliveryPolicy};
 pub use redact::{redact_field, redacting_fields};
 pub use service::{
-    generate_dpop, AuditPage, Clock, CreatedSession, E2eSubmission, Gateway, InjectRequest,
-    InjectResponse, ManualClock, Now, AUDIT_PAGE_DEFAULT, AUDIT_PAGE_MAX, DELETION_RETENTION_SECS,
-    GRANT_TTL_SECS, ISSUER,
+    generate_dpop, AuditPage, ByosInjectRequest, ByosInjectResponse, ByosProxyTarget, Clock,
+    CreateByosSeat, CreatedSession, E2eSubmission, Gateway, InjectRequest, InjectResponse,
+    ManualClock, Now, AUDIT_PAGE_DEFAULT, AUDIT_PAGE_MAX, DELETION_RETENTION_SECS, GRANT_TTL_SECS,
+    ISSUER,
 };
 pub use sql_store::SqlStore;
-pub use store::{MemoryStore, RecipientRow, Store, WrapMode};
+pub use store::{ByosSeatRow, ByosSeatUpdate, MemoryStore, RecipientRow, Store, WrapMode};
 pub use tls::{
     group_code, hybrid_provider, is_hybrid, serve_tls, server_config, tls_classical_kex_total,
     HYBRID_GROUP,

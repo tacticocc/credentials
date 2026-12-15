@@ -32,6 +32,10 @@ pub enum ApiError {
     StoreUnavailable,
     #[error("the workspace is being deleted")]
     WorkspaceDeleting,
+    #[error("the resource state conflicted with another writer")]
+    Conflict,
+    #[error("no healthy seat is available for the requested provider")]
+    NoHealthySeat,
     #[error("the request is invalid")]
     BadRequest,
 }
@@ -51,6 +55,8 @@ impl ApiError {
             Self::AuditAnchorUnavailable => "audit_anchor_unavailable",
             Self::StoreUnavailable => "store_unavailable",
             Self::WorkspaceDeleting => "workspace_deleting",
+            Self::Conflict => "conflict",
+            Self::NoHealthySeat => "no_healthy_seat",
             Self::BadRequest => "bad_request",
         }
     }
@@ -68,8 +74,9 @@ impl ApiError {
             Self::KmsUnavailable
             | Self::AuditFailed
             | Self::StoreUnavailable
-            | Self::AuditAnchorUnavailable => StatusCode::SERVICE_UNAVAILABLE,
-            Self::WorkspaceDeleting => StatusCode::CONFLICT,
+            | Self::AuditAnchorUnavailable
+            | Self::NoHealthySeat => StatusCode::SERVICE_UNAVAILABLE,
+            Self::WorkspaceDeleting | Self::Conflict => StatusCode::CONFLICT,
         }
     }
 }

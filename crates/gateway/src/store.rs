@@ -178,6 +178,36 @@ pub struct RewrapJobRow {
     pub wrapped_count: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ByosSeatRow {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub provider: String,
+    pub label: String,
+    pub plan: String,
+    pub account_hint: String,
+    pub secret_name: String,
+    pub priority: u32,
+    pub enabled: bool,
+    pub cooldown_until: Option<u64>,
+    pub cooldown_reason: Option<String>,
+    pub token_expires_at: Option<u64>,
+    pub renewal_lease_owner: Option<String>,
+    pub renewal_lease_until: Option<u64>,
+    pub renewal_fence: u64,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ByosSeatUpdate {
+    pub label: Option<String>,
+    pub plan: Option<String>,
+    pub account_hint: Option<String>,
+    pub priority: Option<u32>,
+    pub enabled: Option<bool>,
+}
+
 #[async_trait]
 pub trait Store: Send + Sync {
     async fn insert_workspace(&self, row: WorkspaceRow, kek: KekRow) -> Result<(), ApiError>;
@@ -325,6 +355,56 @@ pub trait Store: Send + Sync {
         wrapped_count: u64,
     ) -> Result<(), ApiError>;
     async fn pending_rewrap_jobs(&self) -> Result<Vec<RewrapJobRow>, ApiError>;
+    async fn insert_byos_seat(&self, row: ByosSeatRow, audit: AuditDraft) -> Result<(), ApiError>;
+    async fn byos_seat(&self, workspace_id: Uuid, id: Uuid) -> Result<ByosSeatRow, ApiError>;
+    async fn list_byos_seats(
+        &self,
+        workspace_id: Uuid,
+        provider: Option<&str>,
+    ) -> Result<Vec<ByosSeatRow>, ApiError>;
+    async fn update_byos_seat(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        update: ByosSeatUpdate,
+        now: u64,
+        audit: AuditDraft,
+    ) -> Result<ByosSeatRow, ApiError>;
+    async fn set_byos_seat_cooldown(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        cooldown_until: Option<u64>,
+        cooldown_reason: Option<String>,
+        now: u64,
+        audit: AuditDraft,
+    ) -> Result<ByosSeatRow, ApiError>;
+    async fn delete_byos_seat(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        audit: AuditDraft,
+    ) -> Result<(), ApiError>;
+    async fn acquire_byos_renewal_lease(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        owner: &str,
+        now: u64,
+        lease_until: u64,
+        audit: AuditDraft,
+    ) -> Result<ByosSeatRow, ApiError>;
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_byos_renewal(
+        &self,
+        workspace_id: Uuid,
+        seat_id: Uuid,
+        fence: u64,
+        now: u64,
+        token_expires_at: Option<u64>,
+        version: VersionRow,
+        audit: AuditDraft,
+    ) -> Result<ByosSeatRow, ApiError>;
 }
 
 #[derive(Clone, Debug)]
@@ -376,6 +456,7 @@ struct State {
     revoked_jtis: HashMap<Uuid, (Uuid, u64)>,
     dpop_replay: HashMap<(Uuid, String), u64>,
     rewrap_jobs: HashMap<Uuid, RewrapJobRow>,
+    byos_seats: HashMap<Uuid, ByosSeatRow>,
 }
 
 pub struct MemoryStore {
@@ -800,6 +881,9 @@ impl Store for MemoryStore {
             state.secrets.remove(id);
         }
         state.keks.retain(|_, kek| kek.workspace_id != workspace_id);
+        state
+            .byos_seats
+            .retain(|_, seat| seat.workspace_id != workspace_id);
         Ok(())
     }
 
@@ -1024,6 +1108,209 @@ impl Store for MemoryStore {
             .filter(|job| job.status == "pending")
             .cloned()
             .collect())
+    }
+
+    async fn insert_byos_seat(&self, row: ByosSeatRow, audit: AuditDraft) -> Result<(), ApiError> {
+        self.write_checked(|state| {
+            let duplicate = state
+                .byos_seats
+                .values()
+                .any(|s| s.workspace_id == row.workspace_id && s.secret_name == row.secret_name);
+            if duplicate {
+                return Err(ApiError::Conflict);
+            }
+            append_locked(state, audit, self.fail_appends.load(Ordering::Relaxed))?;
+            state.byos_seats.insert(row.id, row);
+            Ok(())
+        })
+    }
+
+    async fn byos_seat(&self, workspace_id: Uuid, id: Uuid) -> Result<ByosSeatRow, ApiError> {
+        lock(&self.inner)
+            .byos_seats
+            .get(&id)
+            .filter(|seat| seat.workspace_id == workspace_id)
+            .cloned()
+            .ok_or(ApiError::NotFound)
+    }
+
+    async fn list_byos_seats(
+        &self,
+        workspace_id: Uuid,
+        provider: Option<&str>,
+    ) -> Result<Vec<ByosSeatRow>, ApiError> {
+        let state = lock(&self.inner);
+        let mut seats: Vec<ByosSeatRow> = state
+            .byos_seats
+            .values()
+            .filter(|seat| {
+                seat.workspace_id == workspace_id
+                    && provider.is_none_or(|wanted| seat.provider == wanted)
+            })
+            .cloned()
+            .collect();
+        seats.sort_by(|a, b| {
+            a.provider
+                .cmp(&b.provider)
+                .then_with(|| a.priority.cmp(&b.priority))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(seats)
+    }
+
+    async fn update_byos_seat(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        update: ByosSeatUpdate,
+        now: u64,
+        audit: AuditDraft,
+    ) -> Result<ByosSeatRow, ApiError> {
+        let mut state = lock(&self.inner);
+        let exists = state
+            .byos_seats
+            .get(&id)
+            .is_some_and(|seat| seat.workspace_id == workspace_id);
+        if !exists {
+            return Err(ApiError::NotFound);
+        }
+        append_locked(&mut state, audit, self.fail_appends.load(Ordering::Relaxed))?;
+        let seat = state.byos_seats.get_mut(&id).ok_or(ApiError::NotFound)?;
+        if let Some(label) = update.label {
+            seat.label = label;
+        }
+        if let Some(plan) = update.plan {
+            seat.plan = plan;
+        }
+        if let Some(account_hint) = update.account_hint {
+            seat.account_hint = account_hint;
+        }
+        if let Some(priority) = update.priority {
+            seat.priority = priority;
+        }
+        if let Some(enabled) = update.enabled {
+            seat.enabled = enabled;
+        }
+        seat.updated_at = now;
+        Ok(seat.clone())
+    }
+
+    async fn set_byos_seat_cooldown(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        cooldown_until: Option<u64>,
+        cooldown_reason: Option<String>,
+        now: u64,
+        audit: AuditDraft,
+    ) -> Result<ByosSeatRow, ApiError> {
+        let mut state = lock(&self.inner);
+        let exists = state
+            .byos_seats
+            .get(&id)
+            .is_some_and(|seat| seat.workspace_id == workspace_id);
+        if !exists {
+            return Err(ApiError::NotFound);
+        }
+        append_locked(&mut state, audit, self.fail_appends.load(Ordering::Relaxed))?;
+        let seat = state.byos_seats.get_mut(&id).ok_or(ApiError::NotFound)?;
+        seat.cooldown_until = cooldown_until;
+        seat.cooldown_reason = cooldown_reason;
+        seat.updated_at = now;
+        Ok(seat.clone())
+    }
+
+    async fn delete_byos_seat(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        audit: AuditDraft,
+    ) -> Result<(), ApiError> {
+        self.write_checked(|state| {
+            let exists = state
+                .byos_seats
+                .get(&id)
+                .is_some_and(|seat| seat.workspace_id == workspace_id);
+            if !exists {
+                return Err(ApiError::NotFound);
+            }
+            append_locked(state, audit, self.fail_appends.load(Ordering::Relaxed))?;
+            state.byos_seats.remove(&id);
+            Ok(())
+        })
+    }
+
+    async fn acquire_byos_renewal_lease(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        owner: &str,
+        now: u64,
+        lease_until: u64,
+        audit: AuditDraft,
+    ) -> Result<ByosSeatRow, ApiError> {
+        let mut state = lock(&self.inner);
+        let Some(existing) = state
+            .byos_seats
+            .get(&id)
+            .filter(|seat| seat.workspace_id == workspace_id)
+        else {
+            return Err(ApiError::NotFound);
+        };
+        if existing
+            .renewal_lease_until
+            .is_some_and(|until| until > now)
+        {
+            return Err(ApiError::Conflict);
+        }
+        append_locked(&mut state, audit, self.fail_appends.load(Ordering::Relaxed))?;
+        let seat = state.byos_seats.get_mut(&id).ok_or(ApiError::NotFound)?;
+        seat.renewal_fence = seat.renewal_fence.saturating_add(1);
+        seat.renewal_lease_owner = Some(owner.to_owned());
+        seat.renewal_lease_until = Some(lease_until);
+        seat.updated_at = now;
+        Ok(seat.clone())
+    }
+
+    async fn commit_byos_renewal(
+        &self,
+        workspace_id: Uuid,
+        seat_id: Uuid,
+        fence: u64,
+        now: u64,
+        token_expires_at: Option<u64>,
+        version: VersionRow,
+        audit: AuditDraft,
+    ) -> Result<ByosSeatRow, ApiError> {
+        ensure_stored(&version)?;
+        let mut state = lock(&self.inner);
+        let Some(existing) = state
+            .byos_seats
+            .get(&seat_id)
+            .filter(|seat| seat.workspace_id == workspace_id)
+        else {
+            return Err(ApiError::NotFound);
+        };
+        if existing.renewal_fence != fence
+            || !existing
+                .renewal_lease_until
+                .is_some_and(|until| until > now)
+        {
+            return Err(ApiError::Conflict);
+        }
+        append_locked(&mut state, audit, self.fail_appends.load(Ordering::Relaxed))?;
+        state.versions.insert(version.id, version);
+        let seat = state
+            .byos_seats
+            .get_mut(&seat_id)
+            .ok_or(ApiError::NotFound)?;
+        seat.token_expires_at = token_expires_at;
+        seat.cooldown_until = None;
+        seat.cooldown_reason = None;
+        seat.renewal_lease_owner = None;
+        seat.renewal_lease_until = None;
+        seat.updated_at = now;
+        Ok(seat.clone())
     }
 }
 

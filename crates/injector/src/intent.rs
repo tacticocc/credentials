@@ -264,7 +264,7 @@ fn parse_methods(value: &Value) -> Result<Vec<HttpMethod>, InjectorError> {
 }
 
 /// True for a multi-label public DNS name (matching the gateway's policy rule).
-fn public_hostname(host: &str) -> bool {
+pub(crate) fn public_hostname(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() || host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok() {
         return false;

@@ -24,6 +24,11 @@ use crate::anchor::{
 use crate::audit::{
     verify_agent_window, verify_chain, verify_window, AuditDraft, AuditRecord, AuditValue,
 };
+use crate::byos::{
+    renewal_recommended, validate_byos_provider, validate_metadata_field,
+    DEFAULT_RATE_LIMIT_COOLDOWN_SECS, MAX_COOLDOWN_SECS, RENEWAL_LEASE_DEFAULT_SECS,
+    RENEWAL_LEASE_MAX_SECS,
+};
 use crate::dpop::{self, DpopKey};
 use crate::names::valid_secret_name;
 use crate::policy::{
@@ -31,8 +36,8 @@ use crate::policy::{
     scope_allowed_on_agent, scope_allows, validate_policy, Delivery, DeliveryPolicy,
 };
 use crate::store::{
-    AgentRow, KekRow, RecipientRow, RewrapJobRow, SecretRow, SessionRow, Store, VersionRow,
-    WorkspaceKeyRow, WorkspaceRow, WrapMode,
+    AgentRow, ByosSeatRow, ByosSeatUpdate, KekRow, RecipientRow, RewrapJobRow, SecretRow,
+    SessionRow, Store, VersionRow, WorkspaceKeyRow, WorkspaceRow, WrapMode,
 };
 use crate::token::{AgentClaims, DevSigner, DEFAULT_TTL_SECS, MAX_TTL_SECS};
 use crate::upstream::{Outbound, Upstream};
@@ -178,6 +183,51 @@ pub struct InjectRequest {
 }
 
 pub struct InjectResponse {
+    pub upstream_status: u16,
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CreateByosSeat {
+    pub provider: String,
+    pub label: String,
+    pub plan: String,
+    pub account_hint: String,
+    pub secret_name: String,
+    pub priority: u32,
+    pub enabled: bool,
+    pub token_expires_at: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ByosProxyTarget {
+    pub method: String,
+    pub url: String,
+    pub body: Vec<u8>,
+    pub content_type: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ByosInjectRequest {
+    pub token: String,
+    pub dpop: String,
+    pub provider: String,
+    pub fallback_providers: Vec<String>,
+    pub delivery: Delivery,
+    pub target: ByosProxyTarget,
+    pub provider_targets: HashMap<String, ByosProxyTarget>,
+    pub htm: String,
+    pub htu: String,
+    pub local_channel: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ByosInjectResponse {
+    pub seat_id: Uuid,
+    pub provider: String,
+    pub secret_name: String,
+    pub failover_depth: u32,
+    pub renewal_recommended: bool,
     pub upstream_status: u16,
     pub body: Vec<u8>,
 }
@@ -828,11 +878,17 @@ impl Gateway {
         Ok(())
     }
 
-    pub async fn inject(&self, request: InjectRequest) -> Result<InjectResponse, ApiError> {
+    async fn authenticate_agent_request(
+        &self,
+        token: &str,
+        dpop: &str,
+        htm: &str,
+        htu: &str,
+    ) -> Result<(WorkspaceRow, AgentClaims), ApiError> {
         let now = self.clock.unix_secs();
         let claims = self
             .signer
-            .verify(&request.token, &self.issuer, &self.audience, now)?;
+            .verify(token, &self.issuer, &self.audience, now)?;
         let workspace = self.store.workspace(claims.workspace_id).await?;
         if workspace.status != "active" {
             self.audit_or_fail(
@@ -870,13 +926,7 @@ impl Gateway {
         if agent.status != "active" {
             return Err(ApiError::Unauthenticated);
         }
-        let proof = match dpop::verify_dpop(
-            &request.dpop,
-            &request.token,
-            &request.htm,
-            &request.htu,
-            self.clock.unix_secs(),
-        ) {
+        let proof = match dpop::verify_dpop(dpop, token, htm, htu, self.clock.unix_secs()) {
             Ok(proof) => proof,
             Err(err) => {
                 self.deny(workspace.id, claims.agent_id, "dpop").await?;
@@ -899,6 +949,627 @@ impl Gateway {
             }
             Err(err) => return Err(err),
         }
+        Ok((workspace, claims))
+    }
+
+    pub fn now_unix(&self) -> u64 {
+        self.clock.unix_secs()
+    }
+
+    pub async fn create_byos_seat(
+        &self,
+        credential: &str,
+        req: CreateByosSeat,
+    ) -> Result<ByosSeatRow, ApiError> {
+        let workspace = self.authenticate_workspace(credential).await?;
+        self.ensure_active(&workspace)?;
+        let provider = validate_byos_provider(&req.provider)?;
+        let label = validate_metadata_field(&req.label, 128)?;
+        let plan = validate_metadata_field(&req.plan, 64)?;
+        let account_hint = validate_metadata_field(&req.account_hint, 128)?;
+        if !valid_secret_name(&req.secret_name) {
+            return Err(ApiError::BadRequest);
+        }
+        let secret = self
+            .store
+            .secret_by_name(workspace.id, &req.secret_name)
+            .await?;
+        if secret.status != "active" {
+            return Err(ApiError::BadRequest);
+        }
+        let now = self.clock.unix_secs();
+        let row = ByosSeatRow {
+            id: Uuid::now_v7(),
+            workspace_id: workspace.id,
+            provider: provider.clone(),
+            label,
+            plan,
+            account_hint,
+            secret_name: req.secret_name.clone(),
+            priority: req.priority,
+            enabled: req.enabled,
+            cooldown_until: None,
+            cooldown_reason: None,
+            token_expires_at: req.token_expires_at,
+            renewal_lease_owner: None,
+            renewal_lease_until: None,
+            renewal_fence: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        let audit = self.audit(
+            workspace.id,
+            None,
+            "byos.seat.created",
+            vec![
+                ("seat_id".into(), AuditValue::Uuid(row.id)),
+                ("provider".into(), AuditValue::String(provider)),
+                ("secret_name".into(), AuditValue::String(req.secret_name)),
+            ],
+        );
+        self.store.insert_byos_seat(row.clone(), audit).await?;
+        Ok(row)
+    }
+
+    pub async fn list_byos_seats(
+        &self,
+        credential: &str,
+        provider: Option<&str>,
+    ) -> Result<Vec<ByosSeatRow>, ApiError> {
+        let workspace = self.authenticate_workspace(credential).await?;
+        let provider = provider.map(validate_byos_provider).transpose()?;
+        self.store
+            .list_byos_seats(workspace.id, provider.as_deref())
+            .await
+    }
+
+    pub async fn update_byos_seat(
+        &self,
+        credential: &str,
+        seat_id: Uuid,
+        update: ByosSeatUpdate,
+    ) -> Result<ByosSeatRow, ApiError> {
+        let workspace = self.authenticate_workspace(credential).await?;
+        self.ensure_active(&workspace)?;
+        let validated = ByosSeatUpdate {
+            label: update
+                .label
+                .as_deref()
+                .map(|v| validate_metadata_field(v, 128))
+                .transpose()?,
+            plan: update
+                .plan
+                .as_deref()
+                .map(|v| validate_metadata_field(v, 64))
+                .transpose()?,
+            account_hint: update
+                .account_hint
+                .as_deref()
+                .map(|v| validate_metadata_field(v, 128))
+                .transpose()?,
+            priority: update.priority,
+            enabled: update.enabled,
+        };
+        let now = self.clock.unix_secs();
+        let audit = self.audit(
+            workspace.id,
+            None,
+            "byos.seat.updated",
+            vec![("seat_id".into(), AuditValue::Uuid(seat_id))],
+        );
+        self.store
+            .update_byos_seat(workspace.id, seat_id, validated, now, audit)
+            .await
+    }
+
+    pub async fn set_byos_seat_cooldown(
+        &self,
+        credential: &str,
+        seat_id: Uuid,
+        cooldown_secs: Option<u64>,
+        reason: Option<String>,
+    ) -> Result<ByosSeatRow, ApiError> {
+        let workspace = self.authenticate_workspace(credential).await?;
+        self.ensure_active(&workspace)?;
+        let now = self.clock.unix_secs();
+        let (until, reason) = match cooldown_secs {
+            Some(secs) => {
+                if secs == 0 || secs > MAX_COOLDOWN_SECS {
+                    return Err(ApiError::BadRequest);
+                }
+                let reason = match reason.as_deref() {
+                    Some(raw) => Some(validate_metadata_field(raw, 64)?),
+                    None => Some("rate_limited".to_owned()),
+                };
+                (Some(now.saturating_add(secs)), reason)
+            }
+            None => (None, None),
+        };
+        let audit = self.audit(
+            workspace.id,
+            None,
+            "byos.seat.cooldown",
+            vec![("seat_id".into(), AuditValue::Uuid(seat_id))],
+        );
+        self.store
+            .set_byos_seat_cooldown(workspace.id, seat_id, until, reason, now, audit)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn report_byos_seat_cooldown_as_agent(
+        &self,
+        token: &str,
+        dpop: &str,
+        htm: &str,
+        htu: &str,
+        seat_id: Uuid,
+        cooldown_secs: u64,
+        reason: Option<String>,
+    ) -> Result<ByosSeatRow, ApiError> {
+        if cooldown_secs == 0 || cooldown_secs > MAX_COOLDOWN_SECS {
+            return Err(ApiError::BadRequest);
+        }
+        let (workspace, claims) = self
+            .authenticate_agent_request(token, dpop, htm, htu)
+            .await?;
+        let seat = self.store.byos_seat(workspace.id, seat_id).await?;
+        if !scope_allows(&claims.scopes, "inject", &seat.secret_name) {
+            self.deny(workspace.id, claims.agent_id, "scope").await?;
+            return Err(ApiError::Forbidden);
+        }
+        let reason = match reason.as_deref() {
+            Some(raw) => Some(validate_metadata_field(raw, 64)?),
+            None => Some("rate_limited".to_owned()),
+        };
+        let now = self.clock.unix_secs();
+        let audit = self.audit(
+            workspace.id,
+            Some(claims.agent_id),
+            "byos.seat.cooldown",
+            vec![
+                ("seat_id".into(), AuditValue::Uuid(seat_id)),
+                ("provider".into(), AuditValue::String(seat.provider.clone())),
+            ],
+        );
+        self.store
+            .set_byos_seat_cooldown(
+                workspace.id,
+                seat_id,
+                Some(now.saturating_add(cooldown_secs)),
+                reason,
+                now,
+                audit,
+            )
+            .await
+    }
+
+    pub async fn delete_byos_seat(&self, credential: &str, seat_id: Uuid) -> Result<(), ApiError> {
+        let workspace = self.authenticate_workspace(credential).await?;
+        self.ensure_active(&workspace)?;
+        let audit = self.audit(
+            workspace.id,
+            None,
+            "byos.seat.deleted",
+            vec![("seat_id".into(), AuditValue::Uuid(seat_id))],
+        );
+        self.store
+            .delete_byos_seat(workspace.id, seat_id, audit)
+            .await
+    }
+
+    /// Acquire an exclusive, time-bounded single-writer OAuth renewal lease
+    /// with a monotonically incrementing fencing token.
+    pub async fn acquire_byos_renewal_lease(
+        &self,
+        credential: &str,
+        seat_id: Uuid,
+        owner: &str,
+        lease_secs: Option<u64>,
+    ) -> Result<ByosSeatRow, ApiError> {
+        let workspace = self.authenticate_workspace(credential).await?;
+        self.ensure_active(&workspace)?;
+        let owner = validate_metadata_field(owner, 128)?;
+        let ttl = lease_secs.unwrap_or(RENEWAL_LEASE_DEFAULT_SECS);
+        if ttl == 0 || ttl > RENEWAL_LEASE_MAX_SECS {
+            return Err(ApiError::BadRequest);
+        }
+        let now = self.clock.unix_secs();
+        let lease_until = now.saturating_add(ttl);
+        let audit = self.audit(
+            workspace.id,
+            None,
+            "byos.seat.renewal_acquired",
+            vec![
+                ("seat_id".into(), AuditValue::Uuid(seat_id)),
+                ("owner".into(), AuditValue::String(owner.clone())),
+            ],
+        );
+        self.store
+            .acquire_byos_renewal_lease(workspace.id, seat_id, &owner, now, lease_until, audit)
+            .await
+    }
+
+    /// Commit a rotated CRD2 E2E secret version under the active single-writer
+    /// renewal fence. The control plane never sees plaintext OAuth tokens.
+    pub async fn commit_byos_e2e_renewal(
+        &self,
+        credential: &str,
+        seat_id: Uuid,
+        fence: u64,
+        token_expires_at: Option<u64>,
+        submitted: E2eSubmission,
+    ) -> Result<ByosSeatRow, ApiError> {
+        let workspace = self.authenticate_workspace(credential).await?;
+        self.ensure_active(&workspace)?;
+        if submitted.plaintext_len == 0 || submitted.plaintext_len > DEFAULT_MAX_SECRET_BYTES {
+            return Err(ApiError::PayloadTooLarge);
+        }
+        if submitted.payload_ciphertext.is_empty()
+            || submitted.dek_wrapped.is_empty()
+            || submitted.encapsulation.len() != E2E_ENCAPSULATION_LEN
+        {
+            return Err(ApiError::BadRequest);
+        }
+        let registered = self.store.workspace_key(workspace.id).await?;
+        if registered.id != submitted.workspace_key_id {
+            return Err(ApiError::BadRequest);
+        }
+        let seat = self.store.byos_seat(workspace.id, seat_id).await?;
+        let secret = self
+            .store
+            .secret_by_name(workspace.id, &seat.secret_name)
+            .await?;
+        if secret.id != submitted.secret_id {
+            return Err(ApiError::BadRequest);
+        }
+        let latest = self.store.latest_version(secret.id).await?;
+        let next_version = latest.version.checked_add(1).ok_or(ApiError::BadRequest)?;
+        let kek_row = self.store.active_kek(workspace.id).await?;
+        let version = VersionRow {
+            id: submitted.version_id,
+            secret_id: secret.id,
+            workspace_id: workspace.id,
+            version: next_version,
+            sealed: credentials_crypto::SealedSecret {
+                payload_alg: PAYLOAD_ALG.to_owned(),
+                payload_nonce: submitted.payload_nonce,
+                payload_ciphertext: submitted.payload_ciphertext,
+                dek_wrap_alg: E2E_DEK_WRAP_ALG.to_owned(),
+                dek_wrap_nonce: submitted.dek_wrap_nonce,
+                dek_wrapped: submitted.dek_wrapped,
+                plaintext_len: submitted.plaintext_len,
+            },
+            kek_id: kek_row.id,
+            wrap_mode: WrapMode::E2e,
+            e2e_encapsulation: Some(submitted.encapsulation),
+        };
+        let now = self.clock.unix_secs();
+        let audit = self.audit(
+            workspace.id,
+            None,
+            "byos.seat.renewed",
+            vec![
+                ("seat_id".into(), AuditValue::Uuid(seat_id)),
+                ("provider".into(), AuditValue::String(seat.provider)),
+                ("secret_id".into(), AuditValue::Uuid(secret.id)),
+                ("version_id".into(), AuditValue::Uuid(submitted.version_id)),
+                ("wrap_mode".into(), AuditValue::String("e2e".into())),
+            ],
+        );
+        self.store
+            .commit_byos_renewal(
+                workspace.id,
+                seat_id,
+                fence,
+                now,
+                token_expires_at,
+                version,
+                audit,
+            )
+            .await
+    }
+
+    /// Select the highest-priority healthy seat across a provider stack (and
+    /// optional fallback providers) and inject or release an E2E signed grant.
+    pub async fn byos_inject(
+        &self,
+        request: ByosInjectRequest,
+    ) -> Result<ByosInjectResponse, ApiError> {
+        let (workspace, claims) = self
+            .authenticate_agent_request(&request.token, &request.dpop, &request.htm, &request.htu)
+            .await?;
+        let primary_provider = validate_byos_provider(&request.provider)?;
+        let mut provider_order = vec![primary_provider.clone()];
+        for fallback in &request.fallback_providers {
+            let normalized = validate_byos_provider(fallback)?;
+            if !provider_order.contains(&normalized) {
+                provider_order.push(normalized);
+            }
+        }
+        let mut normalized_targets: HashMap<String, ByosProxyTarget> = HashMap::new();
+        for (prov, target) in &request.provider_targets {
+            let normalized = validate_byos_provider(prov)?;
+            normalized_targets.insert(normalized, target.clone());
+        }
+
+        let now = self.clock.unix_secs();
+        let all_seats = self.store.list_byos_seats(workspace.id, None).await?;
+        let mut ordered_candidates: Vec<(ByosSeatRow, u32)> = Vec::new();
+        let mut skipped: u32 = 0;
+        for provider in &provider_order {
+            for seat in all_seats.iter().filter(|s| &s.provider == provider) {
+                if !seat.enabled || seat.cooldown_until.is_some_and(|until| until > now) {
+                    skipped = skipped.saturating_add(1);
+                    continue;
+                }
+                ordered_candidates.push((seat.clone(), skipped));
+            }
+        }
+
+        if matches!(request.delivery, Delivery::Env | Delivery::Header) && !request.local_channel {
+            self.audit_or_fail(
+                workspace.id,
+                Some(claims.agent_id),
+                "secret.access.denied",
+                vec![("reason".into(), AuditValue::String("local_channel".into()))],
+            )
+            .await?;
+            return Err(ApiError::Forbidden);
+        }
+
+        let mut last_rate_limited: Option<ByosInjectResponse> = None;
+        let mut attempted_failovers: u32 = 0;
+
+        for (seat, prior_skipped) in ordered_candidates {
+            let target_req = normalized_targets
+                .get(&seat.provider)
+                .unwrap_or(&request.target);
+            let Ok(secret) = self
+                .store
+                .secret_by_name(workspace.id, &seat.secret_name)
+                .await
+            else {
+                continue;
+            };
+            if secret.status != "active"
+                || !scope_allows(&claims.scopes, "inject", &secret.name)
+                || !delivery_allowed(&secret.policy, request.delivery)
+            {
+                continue;
+            }
+            let host = if matches!(request.delivery, Delivery::Proxy) {
+                if !method_allowed(&target_req.method) || !plain_authority(&target_req.url) {
+                    continue;
+                }
+                let Some(host) = https_host(&target_req.url) else {
+                    continue;
+                };
+                if !host_allowed(&secret.policy.hosts, &host) {
+                    continue;
+                }
+                Some(host)
+            } else {
+                None
+            };
+            let Some(delivery_target) = delivery_target(&secret.policy, request.delivery) else {
+                continue;
+            };
+
+            let mut allow_fields = access_fields(&secret, None, request.delivery, host.as_deref());
+            allow_fields.push(("seat_id".into(), AuditValue::Uuid(seat.id)));
+            allow_fields.push(("provider".into(), AuditValue::String(seat.provider.clone())));
+            self.audit_or_fail(
+                workspace.id,
+                Some(claims.agent_id),
+                "secret.access.allowed",
+                allow_fields,
+            )
+            .await?;
+            self.ensure_anchor_fresh(workspace.id).await?;
+
+            let version = self.store.latest_version(secret.id).await?;
+            let failover_depth = prior_skipped.saturating_add(attempted_failovers);
+            let recommend = renewal_recommended(&seat, now);
+
+            if version.wrap_mode == WrapMode::E2e {
+                let synthetic = InjectRequest {
+                    token: request.token.clone(),
+                    dpop: request.dpop.clone(),
+                    secret: seat.secret_name.clone(),
+                    delivery: request.delivery,
+                    method: target_req.method.clone(),
+                    url: target_req.url.clone(),
+                    body: target_req.body.clone(),
+                    htm: request.htm.clone(),
+                    htu: request.htu.clone(),
+                    local_channel: request.local_channel,
+                    content_type: target_req.content_type.clone(),
+                };
+                let released = self
+                    .release_ciphertext(
+                        workspace.id,
+                        claims.agent_id,
+                        &secret,
+                        &version,
+                        &synthetic,
+                        host.as_deref(),
+                        &delivery_target,
+                    )
+                    .await?;
+                return Ok(ByosInjectResponse {
+                    seat_id: seat.id,
+                    provider: seat.provider,
+                    secret_name: seat.secret_name,
+                    failover_depth,
+                    renewal_recommended: recommend,
+                    upstream_status: released.upstream_status,
+                    body: released.body,
+                });
+            }
+
+            if version.wrap_mode != WrapMode::Gateway || version.e2e_encapsulation.is_some() {
+                return Err(ApiError::DecryptFailed);
+            }
+            let kek_row = self.store.kek(version.kek_id).await?;
+            let kek = self.unwrap_kek(&workspace, &kek_row)?;
+            let plaintext = open_secret(OpenSecret {
+                kek: &kek,
+                kek_id: kek_row.id,
+                kek_version: kek_row.version,
+                ids: VersionIds {
+                    workspace_id: workspace.id,
+                    secret_id: secret.id,
+                    version_id: version.id,
+                },
+                payload_alg: &version.sealed.payload_alg,
+                dek_wrap_alg: &version.sealed.dek_wrap_alg,
+                payload_nonce: &version.sealed.payload_nonce,
+                payload_ciphertext: &version.sealed.payload_ciphertext,
+                dek_wrap_nonce: &version.sealed.dek_wrap_nonce,
+                dek_wrapped: &version.sealed.dek_wrapped,
+            })
+            .map_err(|_| {
+                self.metrics_integrity.fetch_add(1, Ordering::Relaxed);
+                ApiError::DecryptFailed
+            })?;
+
+            let inbound = match (request.delivery, &delivery_target) {
+                (Delivery::Proxy, DeliveryTarget::Header { name, format }) => {
+                    let header_value =
+                        format_header(format, plaintext.as_slice()).ok_or(ApiError::Forbidden)?;
+                    let check_value = ZeroizingBuf::new(header_value.clone());
+                    let inbound = self
+                        .upstream
+                        .forward(Outbound {
+                            method: target_req.method.clone(),
+                            url: target_req.url.clone(),
+                            body: target_req.body.clone(),
+                            header_name: name.clone(),
+                            header_value,
+                            content_type: target_req.content_type.clone(),
+                        })
+                        .await?;
+                    if reflects(&inbound.body, plaintext.as_slice())
+                        || reflects(&inbound.body, check_value.as_bytes())
+                    {
+                        let _ = self
+                            .store
+                            .append_audit(self.audit(
+                                workspace.id,
+                                Some(claims.agent_id),
+                                "secret.access.failed",
+                                vec![("reason".into(), AuditValue::String("reflected".into()))],
+                            ))
+                            .await;
+                        return Err(ApiError::UpstreamFailed);
+                    }
+                    inbound
+                }
+                (Delivery::Header, DeliveryTarget::Header { name, format }) => {
+                    let value =
+                        format_header(format, plaintext.as_slice()).ok_or(ApiError::Forbidden)?;
+                    let body = serde_json::json!({ "header_name": name, "value": value });
+                    crate::upstream::Inbound {
+                        status: 200,
+                        body: serde_json::to_vec(&body).unwrap_or_default(),
+                    }
+                }
+                (Delivery::Env, DeliveryTarget::Env { name: env_name }) => {
+                    let value = std::str::from_utf8(plaintext.as_slice())
+                        .map_err(|_| ApiError::DecryptFailed)?;
+                    let body = serde_json::json!({ "env_name": env_name, "value": value });
+                    crate::upstream::Inbound {
+                        status: 200,
+                        body: serde_json::to_vec(&body).unwrap_or_default(),
+                    }
+                }
+                _ => return Err(ApiError::Forbidden),
+            };
+
+            if matches!(request.delivery, Delivery::Proxy) && inbound.status == 429 {
+                let cd_audit = self.audit(
+                    workspace.id,
+                    Some(claims.agent_id),
+                    "byos.seat.cooldown",
+                    vec![
+                        ("seat_id".into(), AuditValue::Uuid(seat.id)),
+                        ("provider".into(), AuditValue::String(seat.provider.clone())),
+                        ("reason".into(), AuditValue::String("rate_limited".into())),
+                    ],
+                );
+                let _ = self
+                    .store
+                    .set_byos_seat_cooldown(
+                        workspace.id,
+                        seat.id,
+                        Some(now.saturating_add(DEFAULT_RATE_LIMIT_COOLDOWN_SECS)),
+                        Some("rate_limited".to_owned()),
+                        now,
+                        cd_audit,
+                    )
+                    .await;
+                last_rate_limited = Some(ByosInjectResponse {
+                    seat_id: seat.id,
+                    provider: seat.provider,
+                    secret_name: seat.secret_name,
+                    failover_depth,
+                    renewal_recommended: recommend,
+                    upstream_status: inbound.status,
+                    body: inbound.body,
+                });
+                attempted_failovers = attempted_failovers.saturating_add(1);
+                continue;
+            }
+
+            let mut delivered_fields =
+                access_fields(&secret, Some(version.id), request.delivery, host.as_deref());
+            delivered_fields.push(("seat_id".into(), AuditValue::Uuid(seat.id)));
+            delivered_fields.push(("provider".into(), AuditValue::String(seat.provider.clone())));
+            let _ = self
+                .store
+                .append_audit(self.audit(
+                    workspace.id,
+                    Some(claims.agent_id),
+                    "secret.access.delivered",
+                    delivered_fields,
+                ))
+                .await;
+            return Ok(ByosInjectResponse {
+                seat_id: seat.id,
+                provider: seat.provider,
+                secret_name: seat.secret_name,
+                failover_depth,
+                renewal_recommended: recommend,
+                upstream_status: inbound.status,
+                body: inbound.body,
+            });
+        }
+
+        if let Some(rate_limited) = last_rate_limited {
+            return Ok(rate_limited);
+        }
+
+        self.audit_or_fail(
+            workspace.id,
+            Some(claims.agent_id),
+            "secret.access.denied",
+            vec![
+                (
+                    "reason".into(),
+                    AuditValue::String("no_healthy_seat".into()),
+                ),
+                ("provider".into(), AuditValue::String(primary_provider)),
+            ],
+        )
+        .await?;
+        Err(ApiError::NoHealthySeat)
+    }
+
+    pub async fn inject(&self, request: InjectRequest) -> Result<InjectResponse, ApiError> {
+        let (workspace, claims) = self
+            .authenticate_agent_request(&request.token, &request.dpop, &request.htm, &request.htu)
+            .await?;
 
         let secret = match self
             .store

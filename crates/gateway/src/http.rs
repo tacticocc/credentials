@@ -2,6 +2,7 @@
 //! Environment and header delivery require the local Unix socket, which
 //! builds this router with `local_channel` set.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::b64::{b64std_decode, b64std_encode};
@@ -13,12 +14,14 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::byos::{renewal_in_progress, seat_status};
 use crate::login::{self, SharedLogin};
 use crate::policy::{Delivery, DeliveryPolicy};
 use crate::service::{
-    CreatedSession, CreatedVersion, CreatedWorkspace, E2eSubmission, Gateway, InjectRequest,
+    ByosInjectRequest, ByosProxyTarget, CreateByosSeat, CreatedSession, CreatedVersion,
+    CreatedWorkspace, E2eSubmission, Gateway, InjectRequest,
 };
-use crate::store::RecipientRow;
+use crate::store::{ByosSeatRow, ByosSeatUpdate, RecipientRow};
 use crate::ApiError;
 
 #[derive(Clone)]
@@ -124,6 +127,22 @@ fn routes() -> Router<AppState> {
             post(revoke_recipient),
         )
         .route("/v1/e2e-secrets", post(store_e2e_secret))
+        .route(
+            "/v1/byos/seats",
+            get(list_byos_seats).post(create_byos_seat),
+        )
+        .route("/v1/byos/seats/{id}/update", post(update_byos_seat))
+        .route("/v1/byos/seats/{id}/cooldown", post(cooldown_byos_seat))
+        .route("/v1/byos/seats/{id}/delete", post(delete_byos_seat))
+        .route(
+            "/v1/byos/seats/{id}/renewal/acquire",
+            post(acquire_byos_renewal),
+        )
+        .route(
+            "/v1/byos/seats/{id}/renewal/commit",
+            post(commit_byos_renewal),
+        )
+        .route("/v1/byos/inject", post(byos_inject))
         .route("/v1/login", get(login::begin))
         .route("/v1/login/callback", get(login::callback))
         .route("/v1/session", get(login::session))
@@ -456,7 +475,12 @@ async fn inject(
         (Some(outer), Some(inner)) if outer != inner => return Err(ApiError::BadRequest),
         (outer, inner) => inner.or(outer).filter(|value| !value.is_empty()),
     };
-    let htu = request_htu(&headers, state.tls, state.gateway.public_origin())?;
+    let htu = request_htu(
+        &headers,
+        state.tls,
+        state.gateway.public_origin(),
+        "/v1/inject",
+    )?;
     let response = state
         .gateway
         .inject(InjectRequest {
@@ -760,7 +784,386 @@ fn arr12(bytes: Vec<u8>) -> Result<[u8; 12], ApiError> {
     bytes.try_into().map_err(|_| ApiError::BadRequest)
 }
 
-/// DPoP `htu` for `/v1/inject`. With a configured public origin it is that
+#[derive(Deserialize)]
+struct ByosSeatListQuery {
+    provider: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ByosSeatListResponse {
+    seats: Vec<ByosSeatItem>,
+}
+
+/// Metadata-only seat view for Bot UI. Never carries OAuth tokens or secrets.
+#[derive(Serialize)]
+struct ByosSeatItem {
+    id: Uuid,
+    provider: String,
+    label: String,
+    plan: String,
+    account_hint: String,
+    secret_name: String,
+    priority: u32,
+    enabled: bool,
+    status: &'static str,
+    cooldown_until: Option<u64>,
+    cooldown_reason: Option<String>,
+    token_expires_at: Option<u64>,
+    renewal_in_progress: bool,
+    renewal_lease_until: Option<u64>,
+}
+
+fn seat_item(row: ByosSeatRow, now: u64) -> ByosSeatItem {
+    let status = seat_status(&row, now);
+    let in_progress = renewal_in_progress(&row, now);
+    ByosSeatItem {
+        id: row.id,
+        provider: row.provider,
+        label: row.label,
+        plan: row.plan,
+        account_hint: row.account_hint,
+        secret_name: row.secret_name,
+        priority: row.priority,
+        enabled: row.enabled,
+        status,
+        cooldown_until: row.cooldown_until,
+        cooldown_reason: row.cooldown_reason,
+        token_expires_at: row.token_expires_at,
+        renewal_in_progress: in_progress,
+        renewal_lease_until: in_progress.then_some(row.renewal_lease_until).flatten(),
+    }
+}
+
+async fn list_byos_seats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ByosSeatListQuery>,
+) -> Result<Json<ByosSeatListResponse>, ApiError> {
+    let seats = state
+        .gateway
+        .list_byos_seats(bearer(&headers)?, query.provider.as_deref())
+        .await?;
+    let now = state.gateway.now_unix();
+    Ok(Json(ByosSeatListResponse {
+        seats: seats.into_iter().map(|row| seat_item(row, now)).collect(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct CreateByosSeatBody {
+    provider: String,
+    label: String,
+    plan: String,
+    account_hint: String,
+    secret_name: String,
+    #[serde(default)]
+    priority: u32,
+    #[serde(default = "yes")]
+    enabled: bool,
+    #[serde(default)]
+    token_expires_at: Option<u64>,
+}
+
+async fn create_byos_seat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateByosSeatBody>,
+) -> Result<Json<ByosSeatItem>, ApiError> {
+    let row = state
+        .gateway
+        .create_byos_seat(
+            bearer(&headers)?,
+            CreateByosSeat {
+                provider: body.provider,
+                label: body.label,
+                plan: body.plan,
+                account_hint: body.account_hint,
+                secret_name: body.secret_name,
+                priority: body.priority,
+                enabled: body.enabled,
+                token_expires_at: body.token_expires_at,
+            },
+        )
+        .await?;
+    Ok(Json(seat_item(row, state.gateway.now_unix())))
+}
+
+#[derive(Deserialize)]
+struct UpdateByosSeatBody {
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    plan: Option<String>,
+    #[serde(default)]
+    account_hint: Option<String>,
+    #[serde(default)]
+    priority: Option<u32>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+async fn update_byos_seat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    Json(body): Json<UpdateByosSeatBody>,
+) -> Result<Json<ByosSeatItem>, ApiError> {
+    let row = state
+        .gateway
+        .update_byos_seat(
+            bearer(&headers)?,
+            id,
+            ByosSeatUpdate {
+                label: body.label,
+                plan: body.plan,
+                account_hint: body.account_hint,
+                priority: body.priority,
+                enabled: body.enabled,
+            },
+        )
+        .await?;
+    Ok(Json(seat_item(row, state.gateway.now_unix())))
+}
+
+#[derive(Deserialize)]
+struct CooldownByosSeatBody {
+    #[serde(default)]
+    cooldown_secs: Option<u64>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn cooldown_byos_seat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    Json(body): Json<CooldownByosSeatBody>,
+) -> Result<Json<ByosSeatItem>, ApiError> {
+    let row = if let Some(dpop) = headers.get("dpop").and_then(|v| v.to_str().ok()) {
+        let secs = body.cooldown_secs.ok_or(ApiError::BadRequest)?;
+        let path = format!("/v1/byos/seats/{id}/cooldown");
+        let htu = request_htu(&headers, state.tls, state.gateway.public_origin(), &path)?;
+        state
+            .gateway
+            .report_byos_seat_cooldown_as_agent(
+                bearer(&headers)?,
+                dpop,
+                "POST",
+                &htu,
+                id,
+                secs,
+                body.reason,
+            )
+            .await?
+    } else {
+        state
+            .gateway
+            .set_byos_seat_cooldown(bearer(&headers)?, id, body.cooldown_secs, body.reason)
+            .await?
+    };
+    Ok(Json(seat_item(row, state.gateway.now_unix())))
+}
+
+async fn delete_byos_seat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .gateway
+        .delete_byos_seat(bearer(&headers)?, id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct AcquireRenewalBody {
+    owner: String,
+    #[serde(default)]
+    lease_secs: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct AcquireRenewalResponse {
+    seat_id: Uuid,
+    fence: u64,
+    lease_owner: String,
+    lease_until: u64,
+    secret_name: String,
+}
+
+async fn acquire_byos_renewal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    Json(body): Json<AcquireRenewalBody>,
+) -> Result<Json<AcquireRenewalResponse>, ApiError> {
+    let row = state
+        .gateway
+        .acquire_byos_renewal_lease(bearer(&headers)?, id, &body.owner, body.lease_secs)
+        .await?;
+    Ok(Json(AcquireRenewalResponse {
+        seat_id: row.id,
+        fence: row.renewal_fence,
+        lease_owner: row.renewal_lease_owner.unwrap_or_default(),
+        lease_until: row.renewal_lease_until.unwrap_or(0),
+        secret_name: row.secret_name,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CommitRenewalBody {
+    fence: u64,
+    #[serde(default)]
+    token_expires_at: Option<u64>,
+    value: Option<String>,
+    secret_id: Uuid,
+    version_id: Uuid,
+    workspace_key_id: Uuid,
+    payload_nonce: String,
+    payload_ciphertext: String,
+    dek_wrap_nonce: String,
+    dek_wrapped: String,
+    e2e_encapsulation: String,
+    plaintext_len: usize,
+}
+
+async fn commit_byos_renewal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    Json(body): Json<CommitRenewalBody>,
+) -> Result<Json<ByosSeatItem>, ApiError> {
+    if body.value.is_some() {
+        return Err(ApiError::BadRequest);
+    }
+    let row = state
+        .gateway
+        .commit_byos_e2e_renewal(
+            bearer(&headers)?,
+            id,
+            body.fence,
+            body.token_expires_at,
+            E2eSubmission {
+                secret_id: body.secret_id,
+                version_id: body.version_id,
+                workspace_key_id: body.workspace_key_id,
+                payload_nonce: arr12(b64std_decode(&body.payload_nonce)?)?,
+                payload_ciphertext: b64std_decode(&body.payload_ciphertext)?,
+                dek_wrap_nonce: arr12(b64std_decode(&body.dek_wrap_nonce)?)?,
+                dek_wrapped: b64std_decode(&body.dek_wrapped)?,
+                encapsulation: b64std_decode(&body.e2e_encapsulation)?,
+                plaintext_len: body.plaintext_len,
+            },
+        )
+        .await?;
+    Ok(Json(seat_item(row, state.gateway.now_unix())))
+}
+
+#[derive(Deserialize)]
+struct ByosInjectBody {
+    provider: String,
+    #[serde(default)]
+    fallback_providers: Vec<String>,
+    delivery: String,
+    request: Option<ProxyRequest>,
+    #[serde(default)]
+    provider_requests: HashMap<String, ProxyRequest>,
+    #[serde(default)]
+    content_type: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ByosInjectHttpResponse {
+    seat_id: Uuid,
+    provider: String,
+    secret_name: String,
+    failover_depth: u32,
+    renewal_recommended: bool,
+    upstream_status: u16,
+    body: String,
+}
+
+async fn byos_inject(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ByosInjectBody>,
+) -> Result<Json<ByosInjectHttpResponse>, ApiError> {
+    let token = bearer(&headers)?.to_owned();
+    let dpop = headers
+        .get("dpop")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(ApiError::Unauthenticated)?
+        .to_owned();
+    let delivery = Delivery::parse(&body.delivery).ok_or(ApiError::BadRequest)?;
+    let request = body.request.unwrap_or(ProxyRequest {
+        method: "GET".into(),
+        url: String::new(),
+        body: String::new(),
+        content_type: None,
+    });
+    let content_type = match (body.content_type, request.content_type) {
+        (Some(outer), Some(inner)) if outer != inner => return Err(ApiError::BadRequest),
+        (outer, inner) => inner.or(outer).filter(|value| !value.is_empty()),
+    };
+    let mut provider_targets = HashMap::new();
+    for (prov, req) in body.provider_requests {
+        provider_targets.insert(
+            prov,
+            ByosProxyTarget {
+                method: req.method,
+                url: req.url,
+                body: if req.body.is_empty() {
+                    Vec::new()
+                } else {
+                    b64std_decode(&req.body)?
+                },
+                content_type: req.content_type.filter(|value| !value.is_empty()),
+            },
+        );
+    }
+    let htu = request_htu(
+        &headers,
+        state.tls,
+        state.gateway.public_origin(),
+        "/v1/byos/inject",
+    )?;
+    let response = state
+        .gateway
+        .byos_inject(ByosInjectRequest {
+            token,
+            dpop,
+            provider: body.provider,
+            fallback_providers: body.fallback_providers,
+            delivery,
+            target: ByosProxyTarget {
+                method: request.method,
+                url: request.url,
+                body: if request.body.is_empty() {
+                    Vec::new()
+                } else {
+                    b64std_decode(&request.body)?
+                },
+                content_type,
+            },
+            provider_targets,
+            htm: "POST".into(),
+            htu,
+            local_channel: state.local_channel,
+        })
+        .await?;
+    Ok(Json(ByosInjectHttpResponse {
+        seat_id: response.seat_id,
+        provider: response.provider,
+        secret_name: response.secret_name,
+        failover_depth: response.failover_depth,
+        renewal_recommended: response.renewal_recommended,
+        upstream_status: response.upstream_status,
+        body: b64std_encode(&response.body),
+    }))
+}
+
+/// DPoP `htu` for a route path. With a configured public origin it is that
 /// origin plus the path and the Host header is ignored. Otherwise it is built
 /// from the Host header the server received. A client-supplied `x-dpop-htu`
 /// header is never consulted.
@@ -768,9 +1171,10 @@ fn request_htu(
     headers: &HeaderMap,
     tls: bool,
     public_origin: Option<&str>,
+    path: &str,
 ) -> Result<String, ApiError> {
     if let Some(origin) = public_origin {
-        return Ok(format!("{origin}/v1/inject"));
+        return Ok(format!("{origin}{path}"));
     }
     let host = headers
         .get(axum::http::header::HOST)
@@ -785,7 +1189,7 @@ fn request_htu(
         return Err(ApiError::BadRequest);
     }
     let scheme = if tls { "https" } else { "http" };
-    Ok(format!("{scheme}://{host}/v1/inject"))
+    Ok(format!("{scheme}://{host}{path}"))
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
