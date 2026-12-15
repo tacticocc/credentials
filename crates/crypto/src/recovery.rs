@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 
 use crate::aead::{open, seal};
 use crate::hybrid::{unwrap_key_with_aad, wrap_key_with_aad, HybridWrapped};
+use crate::kem::{kem_suite, KemSuiteId};
 use crate::random::random_array;
 use crate::CryptoError;
 use uuid::Uuid;
@@ -52,6 +53,124 @@ impl KitParams {
 pub struct SymmetricWrap {
     pub nonce: [u8; 12],
     pub ciphertext: Vec<u8>,
+}
+
+/// A variable-length workspace key wrapped to a device under a CRD3 [`KemSuiteId`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KemWrappedKey {
+    pub suite: KemSuiteId,
+    pub encapsulation: Vec<u8>,
+    pub nonce: [u8; 12],
+    pub ciphertext: Vec<u8>,
+}
+
+pub fn seal_to_device_crd3(
+    suite_id: KemSuiteId,
+    device_encapsulation_key: &[u8],
+    workspace_id: Uuid,
+    workspace_key: &[u8],
+) -> Result<KemWrappedKey, CryptoError> {
+    if workspace_key.is_empty() || workspace_key.len() > 256 {
+        return Err(CryptoError::KeyLength);
+    }
+    let suite = kem_suite(suite_id);
+    let (encapsulation, shared) = suite.encapsulate(device_encapsulation_key)?;
+    let nonce: [u8; 12] = random_array()?;
+    let ciphertext = seal(
+        &shared,
+        &nonce,
+        workspace_key,
+        &device_aad_crd3(workspace_id, suite_id),
+    )?;
+    Ok(KemWrappedKey {
+        suite: suite_id,
+        encapsulation,
+        nonce,
+        ciphertext,
+    })
+}
+
+pub fn open_from_device_crd3(
+    device_decapsulation_key: &[u8],
+    workspace_id: Uuid,
+    wrapped: &KemWrappedKey,
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    let suite = kem_suite(wrapped.suite);
+    let shared = suite.decapsulate(device_decapsulation_key, &wrapped.encapsulation)?;
+    open(
+        &shared,
+        &wrapped.nonce,
+        &wrapped.ciphertext,
+        &device_aad_crd3(workspace_id, wrapped.suite),
+    )
+}
+
+pub fn seal_secret_to_passkey(
+    prf_output: &[u8; 32],
+    salt: &[u8],
+    workspace_id: Uuid,
+    workspace_key: &[u8],
+) -> Result<SymmetricWrap, CryptoError> {
+    if salt.is_empty() || salt.len() > 64 || workspace_key.is_empty() || workspace_key.len() > 256 {
+        return Err(CryptoError::KeyLength);
+    }
+    let nonce: [u8; 12] = random_array()?;
+    let ciphertext = seal(
+        prf_output,
+        &nonce,
+        workspace_key,
+        &passkey_aad(workspace_id, salt),
+    )?;
+    Ok(SymmetricWrap { nonce, ciphertext })
+}
+
+pub fn open_secret_from_passkey(
+    prf_output: &[u8; 32],
+    salt: &[u8],
+    workspace_id: Uuid,
+    wrapped: &SymmetricWrap,
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    open(
+        prf_output,
+        &wrapped.nonce,
+        &wrapped.ciphertext,
+        &passkey_aad(workspace_id, salt),
+    )
+}
+
+pub fn seal_secret_recovery_kit(
+    secret: &[u8],
+    workspace_id: Uuid,
+    workspace_key: &[u8],
+    params: &KitParams,
+) -> Result<SymmetricWrap, CryptoError> {
+    if secret.len() < 16 || workspace_key.is_empty() || workspace_key.len() > 256 {
+        return Err(CryptoError::KeyLength);
+    }
+    let derived = derive_kit_key(secret, params)?;
+    let nonce: [u8; 12] = random_array()?;
+    let ciphertext = seal(
+        &derived,
+        &nonce,
+        workspace_key,
+        &kit_aad(workspace_id, params),
+    )?;
+    Ok(SymmetricWrap { nonce, ciphertext })
+}
+
+pub fn open_secret_recovery_kit(
+    secret: &[u8],
+    workspace_id: Uuid,
+    wrapped: &SymmetricWrap,
+    params: &KitParams,
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    let derived = derive_kit_key(secret, params)?;
+    open(
+        &derived,
+        &wrapped.nonce,
+        &wrapped.ciphertext,
+        &kit_aad(workspace_id, params),
+    )
 }
 
 pub fn seal_to_device(
@@ -163,6 +282,13 @@ pub fn derive_kit_key(
 fn device_aad(workspace_id: Uuid) -> Vec<u8> {
     let mut aad = b"credentials.workspace.key.v1".to_vec();
     aad.extend_from_slice(workspace_id.as_bytes());
+    aad
+}
+
+fn device_aad_crd3(workspace_id: Uuid, suite: KemSuiteId) -> Vec<u8> {
+    let mut aad = b"credentials.workspace.key.crd3.v1".to_vec();
+    aad.extend_from_slice(workspace_id.as_bytes());
+    aad.extend_from_slice(&suite.code().to_be_bytes());
     aad
 }
 

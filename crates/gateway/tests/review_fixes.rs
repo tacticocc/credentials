@@ -103,6 +103,7 @@ async fn store_e2e(gateway: &Gateway, credential: &str, workspace: Uuid) -> Uuid
                 dek_wrapped: sealed.dek_wrapped,
                 encapsulation: sealed.encapsulation,
                 plaintext_len: sealed.plaintext_len,
+                dek_wrap_alg: None,
             },
         )
         .await
@@ -128,6 +129,7 @@ async fn store_e2e(gateway: &Gateway, credential: &str, workspace: Uuid) -> Uuid
                 wrap_nonce: wrapped.nonce.to_vec(),
                 wrapped_key: wrapped.ciphertext,
                 revoked_at: None,
+                kem_suite: None,
             },
         )
         .await

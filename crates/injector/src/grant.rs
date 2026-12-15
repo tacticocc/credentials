@@ -3,7 +3,9 @@
 //! The control plane signs `b"credentials.grant.v1\n" || grant` with Ed25519.
 //! Nothing in the authorisation object is read before that signature verifies.
 
-use credentials_crypto::{open_e2e, E2eSealed, VersionIds};
+use credentials_crypto::{
+    open_e2e_any, sig_suite, E2eSealed, SigSuiteId, VersionIds, E2E_DEK_WRAP_ALG,
+};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::Value;
 use url::Url;
@@ -116,6 +118,7 @@ pub struct VerifiedGrant {
     secret_name: String,
     iat: u64,
     exp: u64,
+    dek_wrap_alg: String,
     delivery: GrantDelivery,
     sealed: E2eSealed,
 }
@@ -161,12 +164,22 @@ impl VerifiedGrant {
         &self.delivery
     }
 
+    pub fn dek_wrap_alg(&self) -> &str {
+        &self.dek_wrap_alg
+    }
+
     /// Decrypt the payload. Callers outside this crate use [`crate::deliver`].
     pub(crate) fn open(
         &self,
-        decapsulation_key: &[u8; 32],
+        decapsulation_key: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, InjectorError> {
-        open_e2e(decapsulation_key, &self.sealed, self.ids).map_err(|_| InjectorError::Open)
+        open_e2e_any(
+            &self.dek_wrap_alg,
+            decapsulation_key,
+            &self.sealed,
+            self.ids,
+        )
+        .map_err(|_| InjectorError::Open)
     }
 
     pub(crate) fn ensure_fresh(&self, now_unix: u64) -> Result<(), InjectorError> {
@@ -222,8 +235,55 @@ pub fn verify_grant(
     key.verify_strict(&message, &Signature::from_bytes(&signature))
         .map_err(|_| InjectorError::Signature)?;
 
+    verify_grant_claims(&outer, &grant_bytes, grant_kid, now_unix)
+}
+
+/// Verify a signed grant against a hybrid post-quantum control-plane key
+/// (for example `Ed25519+ML-DSA-65`).
+///
+/// Verification is strictly fail-closed: both the classical Ed25519 half and
+/// the post-quantum half must verify before any grant claim is trusted.
+pub fn verify_grant_hybrid(
+    control_plane_pq_key: &[u8],
+    pq_suite: SigSuiteId,
+    grant_json: &[u8],
+    now_unix: u64,
+) -> Result<VerifiedGrant, InjectorError> {
+    let outer: Value = serde_json::from_slice(grant_json).map_err(|_| InjectorError::Grant)?;
+    if !outer.is_object() || str_field(&outer, "wrap_mode")? != "e2e" {
+        return Err(InjectorError::Grant);
+    }
+    let (Some(grant_b64), Some(pq_alg), Some(pq_sig_b64)) = (
+        outer.get("grant").and_then(|v| v.as_str()),
+        outer.get("grant_pq_alg").and_then(|v| v.as_str()),
+        outer.get("grant_pq_signature").and_then(|v| v.as_str()),
+    ) else {
+        return Err(InjectorError::Unsigned);
+    };
+    if pq_alg != pq_suite.as_str() {
+        return Err(InjectorError::Signature);
+    }
+    let grant_kid = str_field(&outer, "grant_kid")?;
+    let grant_bytes = b64_decode(grant_b64)?;
+    let pq_sig = b64_decode(pq_sig_b64).map_err(|_| InjectorError::Signature)?;
+    let mut message = Vec::with_capacity(GRANT_SIGNING_PREFIX.len() + grant_bytes.len());
+    message.extend_from_slice(GRANT_SIGNING_PREFIX);
+    message.extend_from_slice(&grant_bytes);
+    sig_suite(pq_suite)
+        .verify(control_plane_pq_key, &message, &pq_sig)
+        .map_err(|_| InjectorError::Signature)?;
+
+    verify_grant_claims(&outer, &grant_bytes, grant_kid, now_unix)
+}
+
+fn verify_grant_claims(
+    outer: &Value,
+    grant_bytes: &[u8],
+    grant_kid: &str,
+    now_unix: u64,
+) -> Result<VerifiedGrant, InjectorError> {
     // The authorisation object is trusted from here on.
-    let auth: Value = serde_json::from_slice(&grant_bytes).map_err(|_| InjectorError::Grant)?;
+    let auth: Value = serde_json::from_slice(grant_bytes).map_err(|_| InjectorError::Grant)?;
     if !auth.is_object() || u64_field(&auth, "v")? != 1 {
         return Err(InjectorError::Grant);
     }
@@ -235,11 +295,11 @@ pub fn verify_grant(
     let jti = uuid_field(&auth, "jti")?;
 
     let ids = VersionIds {
-        workspace_id: uuid_field(&outer, "workspace_id")?,
-        secret_id: uuid_field(&outer, "secret_id")?,
-        version_id: uuid_field(&outer, "version_id")?,
+        workspace_id: uuid_field(outer, "workspace_id")?,
+        secret_id: uuid_field(outer, "secret_id")?,
+        version_id: uuid_field(outer, "version_id")?,
     };
-    let workspace_key_id = uuid_field(&outer, "workspace_key_id")?;
+    let workspace_key_id = uuid_field(outer, "workspace_key_id")?;
     if uuid_field(&auth, "workspace_id")? != ids.workspace_id
         || uuid_field(&auth, "secret_id")? != ids.secret_id
         || uuid_field(&auth, "version_id")? != ids.version_id
@@ -260,20 +320,31 @@ pub fn verify_grant(
         return Err(InjectorError::Expired);
     }
 
-    let payload_ciphertext = b64_field(&outer, "payload_ciphertext")?;
+    let dek_wrap_alg = match auth.get("dek_wrap_alg") {
+        None => E2E_DEK_WRAP_ALG.to_owned(),
+        Some(Value::String(text)) if !text.is_empty() => text.clone(),
+        Some(_) => return Err(InjectorError::Grant),
+    };
+    if let Some(outer_alg) = outer.get("dek_wrap_alg") {
+        if outer_alg.as_str() != Some(dek_wrap_alg.as_str()) {
+            return Err(InjectorError::Policy);
+        }
+    }
+
+    let payload_ciphertext = b64_field(outer, "payload_ciphertext")?;
     let expected_hash = str_field(&auth, "ciphertext_sha256")?;
     if !is_sha256_hex(expected_hash) || sha256_hex(&payload_ciphertext) != expected_hash {
         return Err(InjectorError::Policy);
     }
     let plaintext_len =
-        usize::try_from(u64_field(&outer, "plaintext_len")?).map_err(|_| InjectorError::Grant)?;
+        usize::try_from(u64_field(outer, "plaintext_len")?).map_err(|_| InjectorError::Grant)?;
     let sealed = E2eSealed {
         workspace_key_id,
-        payload_nonce: nonce_field(&outer, "payload_nonce")?,
+        payload_nonce: nonce_field(outer, "payload_nonce")?,
         payload_ciphertext,
-        dek_wrap_nonce: nonce_field(&outer, "dek_wrap_nonce")?,
-        dek_wrapped: b64_field(&outer, "dek_wrapped")?,
-        encapsulation: b64_field(&outer, "e2e_encapsulation")?,
+        dek_wrap_nonce: nonce_field(outer, "dek_wrap_nonce")?,
+        dek_wrapped: b64_field(outer, "dek_wrapped")?,
+        encapsulation: b64_field(outer, "e2e_encapsulation")?,
         plaintext_len,
     };
 
@@ -299,6 +370,7 @@ pub fn verify_grant(
         secret_name: secret_name.to_owned(),
         iat,
         exp,
+        dek_wrap_alg,
         delivery,
         sealed,
     })

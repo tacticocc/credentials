@@ -26,7 +26,7 @@ DPoP `htu` is `CREDENTIALS_PUBLIC_URL` plus the request path. Production require
 
 ## End-to-end grant
 
-For a `wrap_mode = e2e` row, `POST /v1/inject` returns the ciphertext fields and three more fields. `grant` is base64 of a JSON object. `grant_signature` is base64 of an Ed25519 signature over the prefix `credentials.grant.v1`, a line feed, and the grant bytes. `grant_kid` names the signing key. `GET /v1/keys` returns the public key. Pin that key in the injector.
+For a `wrap_mode = e2e` row, `POST /v1/inject` returns the ciphertext fields, `dek_wrap_alg`, `kem_suite`, and signed grant fields. `grant` is base64 of a JSON object (which binds `dek_wrap_alg` and `ciphertext_sha256`). `grant_signature` is base64 of the legacy Ed25519 signature over `credentials.grant.v1\n || grant`. `grant_pq_alg` (`Ed25519+ML-DSA-65`) and `grant_pq_signature` (base64 of the 3,373-byte hybrid signature over the same domain-separated message) provide fail-closed post-quantum grant verification. `grant_kid` names the signing key. `GET /v1/keys` returns all three public keys (`EdDSA`, `Ed25519+ML-DSA-65`, and `Ed25519+SLH-DSA-SHAKE-128f`) with explicit `purpose` tags. Pin the hybrid grant key in `credentials-injector deliver --control-plane-pq-key` (or `--control-plane-key` for legacy Ed25519).
 
 The grant states the workspace, the secret, the version, the workspace key, the agent, the secret name, and the delivery mode. It has a random `jti` and states `iat` and `exp`. The lifetime is 60 seconds. It holds the SHA-256 of the ciphertext. A proxy grant also holds the method, the URL, the host, the body hash, the content type, the header name, and the header format.
 
@@ -58,7 +58,8 @@ Pass one stable private directory as `--state-dir` to every injector process in 
 | `POST` | `/v1/workspaces/{id}/credential/rotate` | workspace credential |
 | `POST` | `/v1/secrets` | workspace credential |
 | `POST` | `/v1/e2e-secrets` | workspace credential; ciphertext only |
-| `POST` | `/v1/workspace-keys` | workspace credential; encapsulation key only |
+| `POST` | `/v1/workspace-keys` | workspace credential; encapsulation key + optional `kem_suite` (`xwing-768`, `x25519-mlkem1024`, `x25519-mlkem768-hqc192`) |
+| `POST` | `/v1/workspace-keys/rotate` | workspace credential; rotate active key / upgrade `kem_suite` |
 | `GET` | `/v1/workspace-keys` | workspace credential |
 | `POST` | `/v1/recovery-recipients` | workspace credential; wraps only |
 | `GET` | `/v1/recovery-recipients` | workspace credential |
@@ -85,7 +86,7 @@ Pass one stable private directory as `--state-dir` to every injector process in 
 
 `{name}` can contain slashes. Example: `prod/openai/api_key`.
 
-`GET /v1/audit` returns each event hash and the previous hash. It returns 500 events by default. Set `limit` up to 1000. Pass `next_after_seq` as `after_seq` to read the next page. It can return the latest checkpoint signature. It does not return a secret value.
+`GET /v1/audit` returns each event hash and the previous hash. It returns 500 events by default. Set `limit` up to 1000. Pass `next_after_seq` as `after_seq` to read the next page. It can return the latest checkpoint signature, including `pq_alg` (`Ed25519+SLH-DSA-SHAKE-128f`) and `pq_signature` (base64). It does not return a secret value.
 
 `POST /v1/workspaces/{id}/credential/rotate` returns a new workspace credential. The old credential stops working.
 

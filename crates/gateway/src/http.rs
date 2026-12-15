@@ -118,6 +118,7 @@ fn routes() -> Router<AppState> {
             "/v1/workspace-keys",
             post(register_workspace_key).get(get_workspace_key),
         )
+        .route("/v1/workspace-keys/rotate", post(rotate_workspace_key))
         .route(
             "/v1/recovery-recipients",
             post(add_recipient).get(list_recipients),
@@ -162,18 +163,36 @@ struct KeysResponse {
 struct KeyItem {
     kid: String,
     alg: &'static str,
+    purpose: &'static str,
     public_key: String,
 }
 
-/// Unauthenticated. The injector operator pins this key to verify grants.
+/// Unauthenticated. The injector operator pins these keys to verify grants
+/// and audit checkpoints.
 async fn signing_keys(State(state): State<AppState>) -> Json<KeysResponse> {
     let (kid, public_key) = state.gateway.signing_key();
+    let (_, grant_pq_pk, root_pq_pk) = state.gateway.hybrid_signing_keys();
     Json(KeysResponse {
-        keys: vec![KeyItem {
-            kid: kid.to_owned(),
-            alg: "EdDSA",
-            public_key: b64std_encode(&public_key),
-        }],
+        keys: vec![
+            KeyItem {
+                kid: kid.to_owned(),
+                alg: "EdDSA",
+                purpose: "legacy_grant_and_token",
+                public_key: b64std_encode(&public_key),
+            },
+            KeyItem {
+                kid: kid.to_owned(),
+                alg: credentials_crypto::SigSuiteId::Ed25519MlDsa65.as_str(),
+                purpose: "grant_and_session",
+                public_key: b64std_encode(grant_pq_pk),
+            },
+            KeyItem {
+                kid: kid.to_owned(),
+                alg: credentials_crypto::SigSuiteId::Ed25519SlhDsaShake128f.as_str(),
+                purpose: "audit_checkpoint_and_root",
+                public_key: b64std_encode(root_pq_pk),
+            },
+        ],
     })
 }
 
@@ -539,6 +558,10 @@ struct AuditCheckpointResponse {
     seq: u64,
     kid: String,
     signature_hex: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pq_alg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pq_signature: Option<String>,
 }
 
 async fn audit(
@@ -569,6 +592,8 @@ async fn audit(
             seq: row.seq,
             kid: row.kid,
             signature_hex: hex_encode(&row.signature),
+            pq_alg: row.pq_alg,
+            pq_signature: row.pq_signature.as_deref().map(b64std_encode),
         }),
     }))
 }
@@ -605,12 +630,15 @@ async fn delete_workspace(
 #[derive(Deserialize)]
 struct WorkspaceKeyBody {
     encapsulation_key: String,
+    #[serde(default)]
+    kem_suite: Option<String>,
 }
 
 #[derive(Serialize)]
 struct WorkspaceKeyResponse {
     id: Uuid,
     encapsulation_key: String,
+    kem_suite: String,
 }
 
 async fn register_workspace_key(
@@ -619,13 +647,33 @@ async fn register_workspace_key(
     Json(body): Json<WorkspaceKeyBody>,
 ) -> Result<Json<WorkspaceKeyResponse>, ApiError> {
     let key = b64std_decode(&body.encapsulation_key)?;
+    let suite = body.kem_suite.unwrap_or_else(|| "xwing-768".to_owned());
     let id = state
         .gateway
-        .register_workspace_key(bearer(&headers)?, &key)
+        .register_workspace_key_with_suite(bearer(&headers)?, &key, &suite)
         .await?;
     Ok(Json(WorkspaceKeyResponse {
         id,
         encapsulation_key: body.encapsulation_key,
+        kem_suite: suite,
+    }))
+}
+
+async fn rotate_workspace_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<WorkspaceKeyBody>,
+) -> Result<Json<WorkspaceKeyResponse>, ApiError> {
+    let key = b64std_decode(&body.encapsulation_key)?;
+    let suite = body.kem_suite.unwrap_or_else(|| "xwing-768".to_owned());
+    let id = state
+        .gateway
+        .rotate_workspace_key(bearer(&headers)?, &key, &suite)
+        .await?;
+    Ok(Json(WorkspaceKeyResponse {
+        id,
+        encapsulation_key: body.encapsulation_key,
+        kem_suite: suite,
     }))
 }
 
@@ -637,6 +685,7 @@ async fn get_workspace_key(
     Ok(Json(WorkspaceKeyResponse {
         id: key.id,
         encapsulation_key: b64std_encode(&key.encapsulation_key),
+        kem_suite: key.kem_suite,
     }))
 }
 
@@ -650,6 +699,8 @@ struct RecipientBody {
     kdf_params: Option<String>,
     wrap_nonce: String,
     wrapped_key: String,
+    #[serde(default)]
+    kem_suite: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -657,6 +708,8 @@ struct RecipientResponse {
     id: Uuid,
     kind: String,
     revoked_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kem_suite: Option<String>,
 }
 
 async fn add_recipient(
@@ -687,6 +740,7 @@ async fn recipient_row(
         wrap_nonce: b64std_decode(&body.wrap_nonce)?,
         wrapped_key: b64std_decode(&body.wrapped_key)?,
         revoked_at: None,
+        kem_suite: body.kem_suite,
     })
 }
 
@@ -705,6 +759,7 @@ async fn list_recipients(
                 id: row.id,
                 kind: row.kind,
                 revoked_at: row.revoked_at,
+                kem_suite: row.kem_suite,
             })
             .collect(),
     ))
@@ -735,6 +790,8 @@ struct E2eBody {
     dek_wrapped: String,
     e2e_encapsulation: String,
     plaintext_len: usize,
+    #[serde(default)]
+    dek_wrap_alg: Option<String>,
     policy: PolicyBody,
 }
 
@@ -770,6 +827,7 @@ async fn store_e2e_secret(
                 dek_wrapped: b64std_decode(&body.dek_wrapped)?,
                 encapsulation: b64std_decode(&body.e2e_encapsulation)?,
                 plaintext_len: body.plaintext_len,
+                dek_wrap_alg: body.dek_wrap_alg,
             },
         )
         .await?;
@@ -1026,6 +1084,8 @@ struct CommitRenewalBody {
     dek_wrapped: String,
     e2e_encapsulation: String,
     plaintext_len: usize,
+    #[serde(default)]
+    dek_wrap_alg: Option<String>,
 }
 
 async fn commit_byos_renewal(
@@ -1054,6 +1114,7 @@ async fn commit_byos_renewal(
                 dek_wrapped: b64std_decode(&body.dek_wrapped)?,
                 encapsulation: b64std_decode(&body.e2e_encapsulation)?,
                 plaintext_len: body.plaintext_len,
+                dek_wrap_alg: body.dek_wrap_alg,
             },
         )
         .await?;

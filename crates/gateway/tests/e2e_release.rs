@@ -22,6 +22,7 @@ fn submission(sealed: &E2eSealed, ids: VersionIds) -> E2eSubmission {
         dek_wrapped: sealed.dek_wrapped.clone(),
         encapsulation: sealed.encapsulation.clone(),
         plaintext_len: sealed.plaintext_len,
+        dek_wrap_alg: None,
     }
 }
 
@@ -85,6 +86,7 @@ async fn control_plane_releases_ciphertext_and_does_not_unwrap() {
                 wrap_nonce: wrapped.nonce.to_vec(),
                 wrapped_key: wrapped.ciphertext,
                 revoked_at: None,
+                kem_suite: None,
             },
         )
         .await
@@ -103,6 +105,7 @@ async fn control_plane_releases_ciphertext_and_does_not_unwrap() {
                 wrap_nonce: vec![0; 12],
                 wrapped_key: vec![1],
                 revoked_at: None,
+                kem_suite: None,
             },
         )
         .await;
@@ -660,4 +663,129 @@ async fn sqlite_keeps_an_e2e_row_the_gateway_cannot_open() {
     let file = std::fs::read(dir.join("dev.sqlite")).unwrap();
     assert!(!file.windows(b"sk-sqlite".len()).any(|w| w == b"sk-sqlite"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn crd3_http_keys_rotate_and_audit_checkpoint() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use credentials_crypto::{kem_suite, sig_suite, KemSuiteId, SigSuiteId};
+    use tower::ServiceExt;
+
+    let kms = Arc::new(MemoryRootKeys::new(DevPolicy { allow_dev: true }).unwrap());
+    let store = Arc::new(MemoryStore::new());
+    let gateway = Arc::new(
+        Gateway::new(
+            store,
+            kms,
+            Arc::new(RecordingUpstream::new()),
+            Arc::new(ManualClock::new(1_700_000_000)),
+        )
+        .unwrap(),
+    );
+    let created = gateway.create_workspace().await.unwrap();
+    let app = credentials_gateway::router(gateway.clone());
+
+    // GET /v1/keys returns all 3 tiered keys with purpose tags.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/keys")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let keys_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let keys = keys_json["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 3);
+    let grant_key = keys
+        .iter()
+        .find(|k| k["alg"] == "Ed25519+ML-DSA-65")
+        .expect("hybrid grant key");
+    assert_eq!(grant_key["purpose"], "grant_and_session");
+    assert_eq!(
+        STANDARD
+            .decode(grant_key["public_key"].as_str().unwrap())
+            .unwrap()
+            .len(),
+        1984
+    );
+    let root_key = keys
+        .iter()
+        .find(|k| k["alg"] == "Ed25519+SLH-DSA-SHAKE-128f")
+        .expect("root checkpoint key");
+    assert_eq!(root_key["purpose"], "audit_checkpoint_and_root");
+    let root_pk = STANDARD
+        .decode(root_key["public_key"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(root_pk.len(), 64);
+
+    // POST /v1/workspace-keys/rotate upgrades to Lattice-Hedged CRD3.
+    let pair = kem_suite(KemSuiteId::X25519MlKem768Hqc192)
+        .generate_keypair()
+        .unwrap();
+    let rotate_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/workspace-keys/rotate")
+                .header("authorization", format!("Bearer {}", created.credential))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "encapsulation_key": STANDARD.encode(&pair.encapsulation_key),
+                        "kem_suite": "x25519-mlkem768-hqc192",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotate_resp.status(), 200);
+    let rotate_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(rotate_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(rotate_json["kem_suite"], "x25519-mlkem768-hqc192");
+
+    // GET /v1/audit returns the hybrid SLH-DSA checkpoint signature.
+    gateway.shutdown().await.unwrap();
+    let audit_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/audit")
+                .header("authorization", format!("Bearer {}", created.credential))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit_resp.status(), 200);
+    let audit_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(audit_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    let cp = &audit_json["checkpoint"];
+    assert_eq!(cp["pq_alg"], "Ed25519+SLH-DSA-SHAKE-128f");
+    let pq_sig = STANDARD
+        .decode(cp["pq_signature"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(pq_sig.len(), 17_152);
+    let stored = gateway
+        .latest_checkpoint(&created.credential)
+        .await
+        .unwrap()
+        .unwrap();
+    let msg = credentials_gateway::checkpoint_message(created.id, stored.seq, &stored.tip_hash);
+    sig_suite(SigSuiteId::Ed25519SlhDsaShake128f)
+        .verify(&root_pk, &msg, &pq_sig)
+        .unwrap();
 }

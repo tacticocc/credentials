@@ -1395,7 +1395,11 @@ What v1 does about that:
 The post-quantum half is ML-KEM-768.
 The handshake stays confidential if one of the two is broken. rustls and aws-lc-rs implement this hybrid. Credentials code does not invent the group. Spec test 16 negotiates group 4588.
 - v1 does not transport DEKs or KEKs between gateway nodes. Each dev-gateway node unwraps through the KMS itself. If a later feature must send a key to a peer, wrap it with X-Wing to that peer encapsulation key. Encrypt the payload under the resulting 32-byte shared secret with AES-256-GCM. Do not send a raw DEK over TLS and treat that as application-level key transport. Do not send a DEK at all unless a feature cannot call the KMS.
-- Token and DPoP signatures stay Ed25519 or ES256, through KMS where the key is ours. Forgery of those signatures under a future quantum computer would let an attacker mint or replay tokens. It would not unwrap stored ciphertext. Lifetimes are minutes. Revocation does not depend on the signature scheme. A move to Ed25519 plus ML-DSA-65 (FIPS 204) is tracked in section 14. It requires a reviewed implementation and a KMS that can sign it, or a carefully stored wrapped private key. It is not a reason to delay the envelope.
+- Token, grant, and audit checkpoint signatures support **tiered hybrid post-quantum signatures** (`SigSuite`) alongside legacy Ed25519 (`EdDSA`):
+  - **High-frequency tier (`Ed25519+ML-DSA-65`, FIPS 204):** signs every E2E release grant (`grant_pq_alg` + `grant_pq_signature`, 3,373 bytes) and supports hybrid agent session JWTs (`alg: "Ed25519+ML-DSA-65"`). Public key is 1,984 bytes (`32B Ed25519 || 1952B ML-DSA-65`).
+  - **Long-lived root tier (`Ed25519+SLH-DSA-SHAKE-128f`, FIPS 205):** signs every audit checkpoint (`pq_alg` + `pq_signature`, 17,152 bytes). SLH-DSA is stateless hash-based with zero lattice assumption, providing long-term cryptographic diversity for audit history. Public key is 64 bytes (`32B Ed25519 || 32B SLH-DSA`).
+  - Hybrid verification is strictly fail-closed: **both** the classical Ed25519 (`verify_strict`) and post-quantum halves must verify. A tamper in either half fails verification. `GET /v1/keys` publishes all three keys with explicit `purpose` tags (`legacy_grant_and_token`, `grant_and_session`, `audit_checkpoint_and_root`).
+  - `DevSigner` persists the classical seed and hybrid PQ secret keys (`grant_pq_sk_hex`, `root_pq_sk_hex`) in its signer file and deterministically derives them from legacy 32-byte seed files when absent. Moving signing into a non-exportable cloud KMS/HSM remains tracked under M4.
 
 A deployment that needs a FIPS 140-3 module turns that module on and still leaves the hybrid group enabled.
 
@@ -1445,11 +1449,32 @@ Consequences:
 The dev path still creates a tenant root key and a KEK for every workspace.
 The production control plane does not call `CreateTenantRoot`.
 `wrap_mode=gateway` and `wrap_mode=e2e` can coexist.
-Accept `wrap_mode=e2e` only when the encapsulation is 1120 bytes and the wrap label is the CRD2 label.
-Reject a malformed row.
+Accept `wrap_mode=e2e` when the row is either a legacy CRD2 row (`crd2-xwing-aes-256-gcm-v1`, 1,120-byte encapsulation) or a crypto-agile CRD3 row (`crd3-<kem_suite>-aes-256-gcm-v1`) whose encapsulation length matches the registered KEM suite.
+Reject a malformed or suite-mismatched row.
 The offline kit uses Argon2id (RFC 9106) and then AES-256-GCM.
 Choose KDF parameters that are current when the kit is built.
 Do not upload the kit secret.
+
+### 12.1 CRD3 crypto-agile and lattice-hedged envelope
+
+CRD3 extends CRD2 with a `KemSuite` registry, variable-length keys and ciphertexts, and suite-bound associated data while remaining 100% backward compatible with existing CRD2 rows (`open_e2e_any` opens both CRD2 and all CRD3 suites transparently).
+
+| Suite ID | Wire name | `dek_wrap_alg` | Primitives | Security hedge | Encapsulation key | Decapsulation key | Encapsulation CT |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `0x0001` | `xwing-768` | `crd3-xwing-768-aes-256-gcm-v1` | X25519 + ML-KEM-768 (X-Wing) | Classical ECC + Lattice | 1,216 B | 32 B | 1,120 B |
+| `0x0002` | `x25519-mlkem1024` | `crd3-x25519-mlkem1024-aes-256-gcm-v1` | X25519 + ML-KEM-1024 (FIPS 203, Cat 5) | Classical ECC + Cat-5 Lattice | 1,600 B | 96 B | 1,600 B |
+| `0x0003` | `x25519-mlkem768-hqc192` | `crd3-x25519-mlkem768-hqc192-aes-256-gcm-v1` | X25519 + ML-KEM-768 + HQC-192 (FIPS 207) | **Lattice-Hedged** (ECC + Lattice + Code-based) | 5,730 B | 128 B | 10,098 B |
+
+Multi-KEM shared secrets for `0x0002` and `0x0003` are combined with domain-separated SHA3-256 binding all component shared secrets, ciphertexts, and public keys, with explicit all-zero X25519 shared-secret rejection.
+
+CRD3 associated data binds the magic `CRD3` and big-endian 2-byte `kem_suite_id` into both AES-256-GCM operations so suite downgrade or cross-suite splicing fails authentication:
+
+- `AAD_payload_crd3` (56 bytes): `CRD3 (4) || 0x01 (1) || workspace_id (16) || secret_id (16) || version_id (16) || 0x01 (1) || kem_suite_id_be (2)`.
+- `AAD_dek_crd3` (76 bytes): `CRD3 (4) || 0x02 (1) || workspace_id (16) || secret_id (16) || version_id (16) || workspace_key_id (16) || generation_be (4) || 0x01 (1) || kem_suite_id_be (2)`.
+
+Pure-Rust RustCrypto dependencies (all `Apache-2.0 OR MIT`): `x-wing 0.1.1`, `ml-kem 0.3`, `hqc-kem 0.1.0-rc.2`, `ml-dsa 0.1.3`, `slh-dsa 0.2.0`, `x25519-dalek 3.0.0`, `ed25519-dalek 3.0.0`, `sha3 0.12.0`.
+
+**Zero-knowledge `CRD2 -> CRD3` migration:** A workspace rotates its active encapsulation key via `POST /v1/workspace-keys/rotate` with `{ encapsulation_key, kem_suite }`. A customer client/injector opens existing CRD2 rows locally and re-wraps them with `credentials_crypto::rewrap_crd2_to_crd3` under the new CRD3 key and a fresh `version_id`, then uploads ciphertext via `POST /v1/e2e-secrets`. The control plane never sees plaintext during upgrade.
 
 ## 13. Open core and implementation rules
 

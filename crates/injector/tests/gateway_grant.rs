@@ -114,6 +114,7 @@ async fn release(delivery: Delivery, local_channel: bool) -> Released {
                 dek_wrapped: sealed.dek_wrapped.clone(),
                 encapsulation: sealed.encapsulation.clone(),
                 plaintext_len: sealed.plaintext_len,
+                dek_wrap_alg: None,
             },
         )
         .await

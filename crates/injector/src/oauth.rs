@@ -12,7 +12,10 @@ use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
-use credentials_crypto::{open_e2e, seal_e2e, E2eSealed, VersionIds, DEFAULT_MAX_SECRET_BYTES};
+use credentials_crypto::{
+    open_crd3, open_e2e, seal_crd3, seal_e2e, Crd3Sealed, E2eSealed, KemSuiteId, VersionIds,
+    DEFAULT_MAX_SECRET_BYTES,
+};
 use serde_json::{json, Value};
 use url::{form_urlencoded, Url};
 use uuid::Uuid;
@@ -302,6 +305,87 @@ pub async fn renew_e2e_oauth_seat<T: OAuthTokenTransport>(
     .map_err(|_| InjectorError::Seal)?;
 
     Ok(RenewedSeatVersion {
+        secret_id: current_ids.secret_id,
+        version_id: new_version_id,
+        workspace_key_id,
+        sealed,
+        token_expires_at: now_unix.saturating_add(exchanged.expires_in),
+    })
+}
+
+/// Newly sealed CRD3 version ready for `POST /v1/byos/seats/{id}/renewal/commit`.
+pub struct RenewedCrd3SeatVersion {
+    pub secret_id: Uuid,
+    pub version_id: Uuid,
+    pub workspace_key_id: Uuid,
+    pub sealed: Crd3Sealed,
+    pub token_expires_at: u64,
+}
+
+/// Open a sealed CRD3 OAuth seat bundle, exchange its refresh token with the
+/// provider, and re-seal the rotated bundle under a fresh CRD3 version id.
+#[allow(clippy::too_many_arguments)]
+pub async fn renew_crd3_oauth_seat<T: OAuthTokenTransport>(
+    suite: KemSuiteId,
+    decapsulation_key: &[u8],
+    encapsulation_key: &[u8],
+    workspace_key_id: Uuid,
+    current_ids: VersionIds,
+    current_sealed: &Crd3Sealed,
+    transport: &T,
+    now_unix: u64,
+) -> Result<RenewedCrd3SeatVersion, InjectorError> {
+    let plaintext = open_crd3(decapsulation_key, current_sealed, current_ids)
+        .map_err(|_| InjectorError::Open)?;
+    let bundle = OAuthBundle::from_json_bytes(&plaintext)?;
+    drop(plaintext);
+    if bundle.refresh_token.is_empty() || bundle.client_id.is_empty() {
+        return Err(InjectorError::OAuthRenewal);
+    }
+    let token_url = validate_token_url(&bundle.token_url)?;
+
+    let mut form = vec![
+        ("grant_type".to_owned(), "refresh_token".to_owned()),
+        ("refresh_token".to_owned(), bundle.refresh_token.to_string()),
+        ("client_id".to_owned(), bundle.client_id.clone()),
+    ];
+    if let Some(scope) = &bundle.scope {
+        form.push(("scope".to_owned(), scope.clone()));
+    }
+    let exchanged = transport.exchange_refresh(&token_url, &form).await;
+    for (_, value) in &mut form {
+        value.zeroize();
+    }
+    let exchanged = exchanged?;
+    if exchanged.access_token.is_empty() || exchanged.expires_in == 0 {
+        return Err(InjectorError::OAuthRenewal);
+    }
+
+    let rotated = OAuthBundle {
+        access_token: exchanged.access_token,
+        refresh_token: exchanged.refresh_token.unwrap_or(bundle.refresh_token),
+        token_url: bundle.token_url,
+        client_id: bundle.client_id,
+        scope: bundle.scope,
+    };
+    let encoded = rotated.to_json_bytes()?;
+    let new_version_id = Uuid::now_v7();
+    let new_ids = VersionIds {
+        workspace_id: current_ids.workspace_id,
+        secret_id: current_ids.secret_id,
+        version_id: new_version_id,
+    };
+    let sealed = seal_crd3(
+        suite,
+        encapsulation_key,
+        workspace_key_id,
+        new_ids,
+        &encoded,
+        DEFAULT_MAX_SECRET_BYTES,
+    )
+    .map_err(|_| InjectorError::Seal)?;
+
+    Ok(RenewedCrd3SeatVersion {
         secret_id: current_ids.secret_id,
         version_id: new_version_id,
         workspace_key_id,

@@ -206,7 +206,7 @@ pub enum Delivered {
 /// must request a new grant instead of retrying an ambiguous delivery.
 pub async fn deliver<T: Transport>(
     authorized: AuthorizedGrant,
-    decapsulation_key: &[u8; 32],
+    decapsulation_key: impl AsRef<[u8]>,
     body: &[u8],
     transport: &T,
     replay_cache: &ReplayCache,
@@ -215,13 +215,13 @@ pub async fn deliver<T: Transport>(
     validate_request(&grant, body)?;
     claim_grant(&grant, replay_cache, unix_time()?)?;
     grant.ensure_fresh(unix_time()?)?;
-    perform_delivery(grant, decapsulation_key, body, transport).await
+    perform_delivery(grant, decapsulation_key.as_ref(), body, transport).await
 }
 
 #[cfg(test)]
 pub(crate) async fn deliver_at<T: Transport>(
     authorized: AuthorizedGrant,
-    decapsulation_key: &[u8; 32],
+    decapsulation_key: impl AsRef<[u8]>,
     body: &[u8],
     transport: &T,
     replay_cache: &ReplayCache,
@@ -231,7 +231,7 @@ pub(crate) async fn deliver_at<T: Transport>(
     validate_request(&grant, body)?;
     claim_grant(&grant, replay_cache, now_unix)?;
     grant.ensure_fresh(now_unix)?;
-    perform_delivery(grant, decapsulation_key, body, transport).await
+    perform_delivery(grant, decapsulation_key.as_ref(), body, transport).await
 }
 
 fn unix_time() -> Result<u64, InjectorError> {
@@ -265,7 +265,7 @@ fn claim_grant(
 
 async fn perform_delivery<T: Transport>(
     grant: VerifiedGrant,
-    decapsulation_key: &[u8; 32],
+    decapsulation_key: &[u8],
     body: &[u8],
     transport: &T,
 ) -> Result<Delivered, InjectorError> {

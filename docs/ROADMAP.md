@@ -93,7 +93,7 @@ The licence is Apache-2.0.
 
 | Crate | Path | Role |
 | --- | --- | --- |
-| `credentials-crypto` | `crates/crypto` | Envelope encryption, KEK wrap, `RootKeyProvider`, dev and memory providers, X-Wing, and CRD2. |
+| `credentials-crypto` | `crates/crypto` | Envelope encryption, KEK wrap, `RootKeyProvider`, dev and memory providers, X-Wing/CRD2, crypto-agile & lattice-hedged CRD3 (`xwing-768`, `x25519-mlkem1024`, `x25519-mlkem768-hqc192`), and tiered hybrid PQ signatures (`Ed25519+ML-DSA-65`, `Ed25519+SLH-DSA-SHAKE-128f`). |
 | `credentials-gateway` | `crates/gateway` | Axum server for tokens, scopes, inject, the audit chain, SQLite, Postgres, and TLS. |
 | `credentials-client` | `crates/client` | HTTP client with DPoP proofs and TLS 1.3. |
 | `credentials-injector` | `crates/injector` | Opens a `wrap_mode=e2e` grant. The control plane does not link this crate. |

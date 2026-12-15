@@ -13,7 +13,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
-use credentials_crypto::DevPolicy;
+use credentials_crypto::{sig_suite, DevPolicy, SigKeyPair, SigSuiteId};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -42,6 +42,8 @@ pub fn grant_message(grant_json: &[u8]) -> Vec<u8> {
 pub struct DevSigner {
     pub kid: String,
     signing: SigningKey,
+    grant_pq: SigKeyPair,
+    root_pq: SigKeyPair,
 }
 
 #[derive(Clone, Debug)]
@@ -82,7 +84,7 @@ impl DevSigner {
         let mut seed = Zeroizing::new([0u8; 32]);
         credentials_crypto::random_bytes(seed.as_mut_slice())
             .map_err(|_| ApiError::KmsUnavailable)?;
-        Ok(Self::from_seed(kid, seed.as_slice()))
+        Self::from_seed(kid, seed.as_slice())
     }
 
     /// Signing seed for the production control plane. Refused in dev, and
@@ -104,7 +106,7 @@ impl DevSigner {
             if seed.len() != 32 {
                 return Err(ApiError::KmsUnavailable);
             }
-            return Ok(Self::from_seed(file.kid, seed.as_slice()));
+            return Self::from_file(file.kid.clone(), seed.as_slice(), &file);
         }
         let signer = Self::generate("sign-1")?;
         let seed = signer.signing.to_bytes();
@@ -113,6 +115,8 @@ impl DevSigner {
                 .to_owned(),
             kid: signer.kid.clone(),
             seed_hex: hex_encode(&seed),
+            grant_pq_sk_hex: Some(hex_encode(signer.grant_pq.secret_key())),
+            root_pq_sk_hex: Some(hex_encode(signer.root_pq.secret_key())),
         };
         Self::write_seed(path, &file)?;
         Ok(signer)
@@ -133,7 +137,7 @@ impl DevSigner {
             if seed.len() != 32 {
                 return Err(ApiError::KmsUnavailable);
             }
-            return Ok(Self::from_seed(file.kid, seed.as_slice()));
+            return Self::from_file(file.kid.clone(), seed.as_slice(), &file);
         }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -147,18 +151,53 @@ impl DevSigner {
                 .to_owned(),
             kid: signer.kid.clone(),
             seed_hex: hex_encode(&seed),
+            grant_pq_sk_hex: Some(hex_encode(signer.grant_pq.secret_key())),
+            root_pq_sk_hex: Some(hex_encode(signer.root_pq.secret_key())),
         };
         Self::write_seed(path, &file)?;
         Ok(signer)
     }
 
-    fn from_seed(kid: impl Into<String>, seed: &[u8]) -> Self {
+    fn from_file(kid: impl Into<String>, seed: &[u8], file: &SignerFile) -> Result<Self, ApiError> {
         let mut raw = [0u8; 32];
         raw.copy_from_slice(&seed[..32]);
-        Self {
+        let grant_pq = match &file.grant_pq_sk_hex {
+            Some(hex) => {
+                let bytes = Zeroizing::new(hex_decode(hex).map_err(|_| ApiError::KmsUnavailable)?);
+                SigKeyPair::from_secret_key(SigSuiteId::Ed25519MlDsa65, &bytes)
+                    .map_err(|_| ApiError::KmsUnavailable)?
+            }
+            None => SigKeyPair::derive_from_master_seed(SigSuiteId::Ed25519MlDsa65, &raw)
+                .map_err(|_| ApiError::KmsUnavailable)?,
+        };
+        let root_pq = match &file.root_pq_sk_hex {
+            Some(hex) => {
+                let bytes = Zeroizing::new(hex_decode(hex).map_err(|_| ApiError::KmsUnavailable)?);
+                SigKeyPair::from_secret_key(SigSuiteId::Ed25519SlhDsaShake128f, &bytes)
+                    .map_err(|_| ApiError::KmsUnavailable)?
+            }
+            None => SigKeyPair::derive_from_master_seed(SigSuiteId::Ed25519SlhDsaShake128f, &raw)
+                .map_err(|_| ApiError::KmsUnavailable)?,
+        };
+        Ok(Self {
             kid: kid.into(),
             signing: SigningKey::from_bytes(&raw),
-        }
+            grant_pq,
+            root_pq,
+        })
+    }
+
+    fn from_seed(kid: impl Into<String>, seed: &[u8]) -> Result<Self, ApiError> {
+        let mut raw = [0u8; 32];
+        raw.copy_from_slice(&seed[..32]);
+        Ok(Self {
+            kid: kid.into(),
+            signing: SigningKey::from_bytes(&raw),
+            grant_pq: SigKeyPair::derive_from_master_seed(SigSuiteId::Ed25519MlDsa65, &raw)
+                .map_err(|_| ApiError::KmsUnavailable)?,
+            root_pq: SigKeyPair::derive_from_master_seed(SigSuiteId::Ed25519SlhDsaShake128f, &raw)
+                .map_err(|_| ApiError::KmsUnavailable)?,
+        })
     }
 
     /// Sign raw bytes with the gateway key.
@@ -176,6 +215,39 @@ impl DevSigner {
     /// Sign a release grant: `GRANT_PREFIX || grant_json`.
     pub fn sign_grant(&self, grant_json: &[u8]) -> Vec<u8> {
         self.sign_message(&grant_message(grant_json))
+    }
+
+    /// Sign a release grant with the high-frequency hybrid PQ suite
+    /// (`Ed25519+ML-DSA-65`): covers `GRANT_PREFIX || grant_json`.
+    pub fn sign_grant_pq(&self, grant_json: &[u8]) -> Result<Vec<u8>, ApiError> {
+        sig_suite(SigSuiteId::Ed25519MlDsa65)
+            .sign(self.grant_pq.secret_key(), &grant_message(grant_json))
+            .map_err(|_| ApiError::KmsUnavailable)
+    }
+
+    /// Hybrid `Ed25519+ML-DSA-65` public key for grants and hybrid JWTs.
+    pub fn grant_pq_public_key(&self) -> &[u8] {
+        &self.grant_pq.public_key
+    }
+
+    /// Sign an audit checkpoint message with the long-lived hash-based hybrid
+    /// root suite (`Ed25519+SLH-DSA-SHAKE-128f`).
+    pub fn sign_checkpoint_pq(&self, message: &[u8]) -> Result<Vec<u8>, ApiError> {
+        sig_suite(SigSuiteId::Ed25519SlhDsaShake128f)
+            .sign(self.root_pq.secret_key(), message)
+            .map_err(|_| ApiError::KmsUnavailable)
+    }
+
+    /// Verify an audit checkpoint message against the hybrid root key.
+    pub fn verify_checkpoint_pq(&self, message: &[u8], signature: &[u8]) -> bool {
+        sig_suite(SigSuiteId::Ed25519SlhDsaShake128f)
+            .verify(&self.root_pq.public_key, message, signature)
+            .is_ok()
+    }
+
+    /// Hybrid `Ed25519+SLH-DSA-SHAKE-128f` public key for audit checkpoints.
+    pub fn root_pq_public_key(&self) -> &[u8] {
+        &self.root_pq.public_key
     }
 
     /// The 32-byte Ed25519 public key. Published at `GET /v1/keys`.
@@ -260,6 +332,49 @@ impl DevSigner {
         ))
     }
 
+    /// Issue a hybrid post-quantum JWT (`alg = "Ed25519+ML-DSA-65"`).
+    pub fn sign_hybrid(
+        &self,
+        iss: &str,
+        aud: &str,
+        claims: &AgentClaims,
+    ) -> Result<String, ApiError> {
+        if claims.exp <= claims.iat || claims.exp - claims.iat > MAX_TTL_SECS {
+            return Err(ApiError::BadRequest);
+        }
+        let header = format!(
+            r#"{{"alg":"{}","kid":"{}","typ":"JWT"}}"#,
+            SigSuiteId::Ed25519MlDsa65.as_str(),
+            json_escape(&self.kid)
+        );
+        let wire = WireClaims {
+            iss: iss.to_owned(),
+            aud: aud.to_owned(),
+            sub: format!("agent:{}", claims.agent_id),
+            iat: claims.iat,
+            nbf: claims.iat,
+            exp: claims.exp,
+            jti: claims.jti.to_string(),
+            workspace_id: claims.workspace_id.to_string(),
+            agent_id: claims.agent_id.to_string(),
+            session_id: claims.session_id.to_string(),
+            scopes: claims.scopes.clone(),
+            cnf: Cnf {
+                jkt: claims.jkt.clone(),
+            },
+        };
+        let payload = serde_json::to_vec(&wire).map_err(|_| ApiError::BadRequest)?;
+        let signing_input = format!(
+            "{}.{}",
+            b64url_encode(header.as_bytes()),
+            b64url_encode(&payload)
+        );
+        let signature = sig_suite(SigSuiteId::Ed25519MlDsa65)
+            .sign(self.grant_pq.secret_key(), signing_input.as_bytes())
+            .map_err(|_| ApiError::KmsUnavailable)?;
+        Ok(format!("{signing_input}.{}", b64url_encode(&signature)))
+    }
+
     pub fn verify(
         &self,
         token: &str,
@@ -270,23 +385,38 @@ impl DevSigner {
         let (header_b64, payload_b64, sig_b64) = split_jwt(token)?;
         let header: serde_json::Value = serde_json::from_slice(&b64url_decode(header_b64)?)
             .map_err(|_| ApiError::Unauthenticated)?;
-        if header.get("alg").and_then(|v| v.as_str()) != Some("EdDSA") {
-            return Err(ApiError::Unauthenticated);
-        }
+        let alg = header
+            .get("alg")
+            .and_then(|v| v.as_str())
+            .ok_or(ApiError::Unauthenticated)?;
         if header.get("kid").and_then(|v| v.as_str()) != Some(self.kid.as_str()) {
             return Err(ApiError::Unauthenticated);
         }
         let signing_input = format!("{header_b64}.{payload_b64}");
         let sig_bytes = b64url_decode(sig_b64)?;
-        let sig_array: [u8; 64] = sig_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| ApiError::Unauthenticated)?;
-        let signature = Signature::from_bytes(&sig_array);
-        self.signing
-            .verifying_key()
-            .verify(signing_input.as_bytes(), &signature)
-            .map_err(|_| ApiError::Unauthenticated)?;
+        match alg {
+            "EdDSA" => {
+                let sig_array: [u8; 64] = sig_bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ApiError::Unauthenticated)?;
+                let signature = Signature::from_bytes(&sig_array);
+                self.signing
+                    .verifying_key()
+                    .verify(signing_input.as_bytes(), &signature)
+                    .map_err(|_| ApiError::Unauthenticated)?;
+            }
+            "Ed25519+ML-DSA-65" => {
+                sig_suite(SigSuiteId::Ed25519MlDsa65)
+                    .verify(
+                        &self.grant_pq.public_key,
+                        signing_input.as_bytes(),
+                        &sig_bytes,
+                    )
+                    .map_err(|_| ApiError::Unauthenticated)?;
+            }
+            _ => return Err(ApiError::Unauthenticated),
+        }
         let wire: WireClaims = serde_json::from_slice(&b64url_decode(payload_b64)?)
             .map_err(|_| ApiError::Unauthenticated)?;
         if wire.iss != iss || wire.aud != aud {
@@ -337,6 +467,10 @@ struct SignerFile {
     warning: String,
     kid: String,
     seed_hex: String,
+    #[serde(default)]
+    grant_pq_sk_hex: Option<String>,
+    #[serde(default)]
+    root_pq_sk_hex: Option<String>,
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
