@@ -269,15 +269,20 @@ pub trait Store: Send + Sync {
     /// cannot be separate commits.
     async fn swap_active_kek(&self, old_id: Uuid, new_kek: KekRow) -> Result<(), ApiError>;
     async fn active_kek(&self, workspace_id: Uuid) -> Result<KekRow, ApiError>;
-    async fn kek(&self, id: Uuid) -> Result<KekRow, ApiError>;
+    async fn kek(&self, workspace_id: Uuid, id: Uuid) -> Result<KekRow, ApiError>;
     async fn list_keks(&self, workspace_id: Uuid) -> Result<Vec<KekRow>, ApiError>;
-    async fn set_kek_status(&self, id: Uuid, status: &str) -> Result<(), ApiError>;
+    async fn set_kek_status(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        status: &str,
+    ) -> Result<(), ApiError>;
     async fn next_kek_version(&self, workspace_id: Uuid) -> Result<u32, ApiError>;
     async fn insert_agent(&self, row: AgentRow) -> Result<(), ApiError>;
-    async fn agent(&self, id: Uuid) -> Result<AgentRow, ApiError>;
+    async fn agent(&self, workspace_id: Uuid, id: Uuid) -> Result<AgentRow, ApiError>;
     async fn insert_session(&self, row: SessionRow) -> Result<(), ApiError>;
-    async fn session(&self, id: Uuid) -> Result<SessionRow, ApiError>;
-    async fn revoke_session(&self, id: Uuid, at: u64) -> Result<(), ApiError>;
+    async fn session(&self, workspace_id: Uuid, id: Uuid) -> Result<SessionRow, ApiError>;
+    async fn revoke_session(&self, workspace_id: Uuid, id: Uuid, at: u64) -> Result<(), ApiError>;
     async fn insert_secret(
         &self,
         secret: SecretRow,
@@ -287,13 +292,22 @@ pub trait Store: Send + Sync {
     async fn insert_version(&self, version: VersionRow, audit: AuditDraft)
         -> Result<u32, ApiError>;
     async fn secret_by_name(&self, workspace_id: Uuid, name: &str) -> Result<SecretRow, ApiError>;
-    async fn latest_version(&self, secret_id: Uuid) -> Result<VersionRow, ApiError>;
-    async fn versions_for_kek(&self, kek_id: Uuid) -> Result<Vec<VersionRow>, ApiError>;
+    async fn latest_version(
+        &self,
+        workspace_id: Uuid,
+        secret_id: Uuid,
+    ) -> Result<VersionRow, ApiError>;
+    async fn versions_for_kek(
+        &self,
+        workspace_id: Uuid,
+        kek_id: Uuid,
+    ) -> Result<Vec<VersionRow>, ApiError>;
     /// Replace the data-key wrap only when the row still names `expected_kek`.
     /// Payload columns stay as they are. `false` means another writer already
     /// moved the row.
     async fn update_wrap(
         &self,
+        workspace_id: Uuid,
         version_id: Uuid,
         expected_kek: Uuid,
         sealed: SealedSecret,
@@ -370,7 +384,12 @@ pub trait Store: Send + Sync {
         workspace_id: Uuid,
         expires_at: u64,
     ) -> Result<(), ApiError>;
-    async fn jti_is_revoked(&self, jti: Uuid, now: u64) -> Result<bool, ApiError>;
+    async fn jti_is_revoked(
+        &self,
+        workspace_id: Uuid,
+        jti: Uuid,
+        now: u64,
+    ) -> Result<bool, ApiError>;
     /// Record a DPoP `jti` for one workspace. A repeat of the same
     /// (workspace, jti) pair returns `Unauthenticated`.
     async fn claim_dpop_jti(
@@ -383,6 +402,7 @@ pub trait Store: Send + Sync {
     async fn insert_rewrap_job(&self, job: RewrapJobRow) -> Result<(), ApiError>;
     async fn finish_rewrap_job(
         &self,
+        workspace_id: Uuid,
         id: Uuid,
         status: &str,
         wrapped_count: u64,
@@ -426,7 +446,7 @@ pub trait Store: Send + Sync {
         now: u64,
         lease_until: u64,
         audit: AuditDraft,
-    ) -> Result<ByosSeatRow, ApiError>;
+    ) -> Result<(ByosSeatRow, Option<VersionRow>), ApiError>;
     async fn release_byos_renewal_lease(
         &self,
         workspace_id: Uuid,
@@ -654,10 +674,11 @@ impl Store for MemoryStore {
             .ok_or(ApiError::KmsUnavailable)
     }
 
-    async fn kek(&self, id: Uuid) -> Result<KekRow, ApiError> {
+    async fn kek(&self, workspace_id: Uuid, id: Uuid) -> Result<KekRow, ApiError> {
         lock(&self.inner)
             .keks
             .get(&id)
+            .filter(|kek| kek.workspace_id == workspace_id)
             .cloned()
             .ok_or(ApiError::KmsUnavailable)
     }
@@ -671,13 +692,21 @@ impl Store for MemoryStore {
             .collect())
     }
 
-    async fn set_kek_status(&self, id: Uuid, status: &str) -> Result<(), ApiError> {
+    async fn set_kek_status(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        status: &str,
+    ) -> Result<(), ApiError> {
         let mut state = lock(&self.inner);
-        let workspace_id = state
+        let existing_ws = state
             .keks
             .get(&id)
             .map(|kek| kek.workspace_id)
             .ok_or(ApiError::NotFound)?;
+        if existing_ws != workspace_id {
+            return Err(ApiError::NotFound);
+        }
         if status == "active"
             && state.keks.values().any(|kek| {
                 kek.id != id && kek.status == "active" && kek.workspace_id == workspace_id
@@ -706,10 +735,11 @@ impl Store for MemoryStore {
         Ok(())
     }
 
-    async fn agent(&self, id: Uuid) -> Result<AgentRow, ApiError> {
+    async fn agent(&self, workspace_id: Uuid, id: Uuid) -> Result<AgentRow, ApiError> {
         lock(&self.inner)
             .agents
             .get(&id)
+            .filter(|agent| agent.workspace_id == workspace_id)
             .cloned()
             .ok_or(ApiError::NotFound)
     }
@@ -719,17 +749,22 @@ impl Store for MemoryStore {
         Ok(())
     }
 
-    async fn session(&self, id: Uuid) -> Result<SessionRow, ApiError> {
+    async fn session(&self, workspace_id: Uuid, id: Uuid) -> Result<SessionRow, ApiError> {
         lock(&self.inner)
             .sessions
             .get(&id)
+            .filter(|session| session.workspace_id == workspace_id)
             .cloned()
             .ok_or(ApiError::Unauthenticated)
     }
 
-    async fn revoke_session(&self, id: Uuid, at: u64) -> Result<(), ApiError> {
+    async fn revoke_session(&self, workspace_id: Uuid, id: Uuid, at: u64) -> Result<(), ApiError> {
         let mut state = lock(&self.inner);
-        let session = state.sessions.get_mut(&id).ok_or(ApiError::NotFound)?;
+        let session = state
+            .sessions
+            .get_mut(&id)
+            .filter(|session| session.workspace_id == workspace_id)
+            .ok_or(ApiError::NotFound)?;
         session.revoked_at = Some(at);
         Ok(())
     }
@@ -786,27 +821,42 @@ impl Store for MemoryStore {
             .ok_or(ApiError::NotFound)
     }
 
-    async fn latest_version(&self, secret_id: Uuid) -> Result<VersionRow, ApiError> {
+    async fn latest_version(
+        &self,
+        workspace_id: Uuid,
+        secret_id: Uuid,
+    ) -> Result<VersionRow, ApiError> {
         lock(&self.inner)
             .versions
             .values()
-            .filter(|version| version.secret_id == secret_id)
+            .filter(|version| {
+                version.workspace_id == workspace_id && version.secret_id == secret_id
+            })
             .max_by_key(|version| version.version)
             .cloned()
             .ok_or(ApiError::NotFound)
     }
 
-    async fn versions_for_kek(&self, kek_id: Uuid) -> Result<Vec<VersionRow>, ApiError> {
+    async fn versions_for_kek(
+        &self,
+        workspace_id: Uuid,
+        kek_id: Uuid,
+    ) -> Result<Vec<VersionRow>, ApiError> {
         Ok(lock(&self.inner)
             .versions
             .values()
-            .filter(|version| version.kek_id == kek_id && version.wrap_mode == WrapMode::Gateway)
+            .filter(|version| {
+                version.workspace_id == workspace_id
+                    && version.kek_id == kek_id
+                    && version.wrap_mode == WrapMode::Gateway
+            })
             .cloned()
             .collect())
     }
 
     async fn update_wrap(
         &self,
+        workspace_id: Uuid,
         version_id: Uuid,
         expected_kek: Uuid,
         sealed: SealedSecret,
@@ -816,6 +866,7 @@ impl Store for MemoryStore {
         let version = state
             .versions
             .get_mut(&version_id)
+            .filter(|version| version.workspace_id == workspace_id)
             .ok_or(ApiError::NotFound)?;
         if version.wrap_mode != WrapMode::Gateway {
             return Err(ApiError::BadRequest);
@@ -1141,12 +1192,17 @@ impl Store for MemoryStore {
         Ok(())
     }
 
-    async fn jti_is_revoked(&self, jti: Uuid, now: u64) -> Result<bool, ApiError> {
+    async fn jti_is_revoked(
+        &self,
+        workspace_id: Uuid,
+        jti: Uuid,
+        now: u64,
+    ) -> Result<bool, ApiError> {
         let state = lock(&self.inner);
         Ok(state
             .revoked_jtis
             .get(&jti)
-            .is_some_and(|(_, expires)| *expires > now))
+            .is_some_and(|(ws, expires)| *ws == workspace_id && *expires > now))
     }
 
     async fn claim_dpop_jti(
@@ -1179,12 +1235,17 @@ impl Store for MemoryStore {
 
     async fn finish_rewrap_job(
         &self,
+        workspace_id: Uuid,
         id: Uuid,
         status: &str,
         wrapped_count: u64,
     ) -> Result<(), ApiError> {
         let mut state = lock(&self.inner);
-        let job = state.rewrap_jobs.get_mut(&id).ok_or(ApiError::NotFound)?;
+        let job = state
+            .rewrap_jobs
+            .get_mut(&id)
+            .filter(|job| job.workspace_id == workspace_id)
+            .ok_or(ApiError::NotFound)?;
         job.status = status.to_owned();
         job.wrapped_count = wrapped_count;
         Ok(())
@@ -1337,7 +1398,7 @@ impl Store for MemoryStore {
         now: u64,
         lease_until: u64,
         audit: AuditDraft,
-    ) -> Result<ByosSeatRow, ApiError> {
+    ) -> Result<(ByosSeatRow, Option<VersionRow>), ApiError> {
         let mut state = lock(&self.inner);
         let Some(existing) = state
             .byos_seats
@@ -1358,7 +1419,21 @@ impl Store for MemoryStore {
         seat.renewal_lease_owner = Some(owner.to_owned());
         seat.renewal_lease_until = Some(lease_until);
         seat.updated_at = now;
-        Ok(seat.clone())
+        let seat_cloned = seat.clone();
+        let current_version = state
+            .secrets
+            .values()
+            .find(|s| s.workspace_id == workspace_id && s.name == seat_cloned.secret_name)
+            .and_then(|secret| {
+                state
+                    .versions
+                    .values()
+                    .filter(|v| v.workspace_id == workspace_id && v.secret_id == secret.id)
+                    .max_by_key(|v| v.version)
+                    .filter(|v| v.wrap_mode == WrapMode::E2e)
+                    .cloned()
+            });
+        Ok((seat_cloned, current_version))
     }
 
     async fn release_byos_renewal_lease(

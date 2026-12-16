@@ -8,10 +8,11 @@
 //! provider run at once; further requests get 503 instead of queueing.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Json;
@@ -36,8 +37,12 @@ pub const MAX_SESSIONS: usize = 100_000;
 pub const MAX_IDP_CALLS: usize = 16;
 /// Rate limit window for unauthenticated `GET /v1/login`.
 pub const LOGIN_RATE_WINDOW: Duration = Duration::from_secs(60);
-/// Maximum `GET /v1/login` starts accepted per [`LOGIN_RATE_WINDOW`].
+/// Maximum `GET /v1/login` starts accepted per peer IP per [`LOGIN_RATE_WINDOW`].
 pub const MAX_LOGIN_STARTS_PER_WINDOW: usize = 30;
+/// Maximum `GET /v1/login` starts accepted globally per [`LOGIN_RATE_WINDOW`].
+pub const MAX_LOGIN_STARTS_GLOBAL_PER_WINDOW: usize = 600;
+/// Maximum tracked peer IP rate-limit buckets.
+pub const MAX_LOGIN_RATE_BUCKETS: usize = 4_096;
 
 struct Expiring {
     value: String,
@@ -49,13 +54,18 @@ struct RateWindow {
     count: usize,
 }
 
+struct LoginRateLimiter {
+    global: RateWindow,
+    per_ip: HashMap<Option<IpAddr>, RateWindow>,
+}
+
 pub struct LoginHub {
     client: OidcClient,
     secret: Option<String>,
     pending: Mutex<HashMap<String, Expiring>>,
     sessions: Mutex<HashMap<String, Expiring>>,
     idp_calls: Semaphore,
-    rate: Mutex<RateWindow>,
+    rate: Mutex<LoginRateLimiter>,
 }
 
 /// A poisoned lock still holds a usable map, so recover it instead of panicking.
@@ -136,35 +146,62 @@ impl LoginHub {
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             idp_calls: Semaphore::new(MAX_IDP_CALLS),
-            rate: Mutex::new(RateWindow {
-                window_start: Instant::now(),
-                count: 0,
+            rate: Mutex::new(LoginRateLimiter {
+                global: RateWindow {
+                    window_start: Instant::now(),
+                    count: 0,
+                },
+                per_ip: HashMap::new(),
             }),
         }
     }
 
-    fn allow_login_start(&self, now: Instant) -> bool {
-        let mut window = self
+    fn allow_login_start(&self, peer_ip: Option<IpAddr>, now: Instant) -> bool {
+        let mut limiter = self
             .rate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if now.duration_since(window.window_start) >= LOGIN_RATE_WINDOW {
-            window.window_start = now;
-            window.count = 0;
+        if now.duration_since(limiter.global.window_start) >= LOGIN_RATE_WINDOW {
+            limiter.global.window_start = now;
+            limiter.global.count = 0;
         }
-        if window.count >= MAX_LOGIN_STARTS_PER_WINDOW {
+        if limiter.global.count >= MAX_LOGIN_STARTS_GLOBAL_PER_WINDOW {
             return false;
         }
-        window.count += 1;
+        if !limiter.per_ip.contains_key(&peer_ip) && limiter.per_ip.len() >= MAX_LOGIN_RATE_BUCKETS
+        {
+            limiter
+                .per_ip
+                .retain(|_, w| now.duration_since(w.window_start) < LOGIN_RATE_WINDOW);
+            if limiter.per_ip.len() >= MAX_LOGIN_RATE_BUCKETS {
+                return false;
+            }
+        }
+        let bucket = limiter.per_ip.entry(peer_ip).or_insert(RateWindow {
+            window_start: now,
+            count: 0,
+        });
+        if now.duration_since(bucket.window_start) >= LOGIN_RATE_WINDOW {
+            bucket.window_start = now;
+            bucket.count = 0;
+        }
+        if bucket.count >= MAX_LOGIN_STARTS_PER_WINDOW {
+            return false;
+        }
+        bucket.count += 1;
+        limiter.global.count += 1;
         true
     }
 }
 
-pub async fn begin(State(state): State<AppState>) -> Response {
+pub async fn begin(State(state): State<AppState>, extensions: axum::http::Extensions) -> Response {
     let Some(login) = &state.login else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if !login.allow_login_start(Instant::now()) {
+    let peer_ip = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    if !login.allow_login_start(peer_ip, Instant::now()) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     // Refuse before calling the identity provider when the table is full.
@@ -305,6 +342,20 @@ pub async fn dashboard() -> impl IntoResponse {
     )
 }
 
+pub async fn dashboard_js() -> impl IntoResponse {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("../../../dashboard/dashboard.js"),
+    )
+}
+
 fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     let header = headers.get(header::COOKIE)?.to_str().ok()?;
     header.split(';').find_map(|part| {
@@ -409,5 +460,29 @@ mod tests {
         assert!(plain.contains("Max-Age=3600"));
         assert!(!plain.contains("Secure"));
         assert!(cookie_attrs(true, PENDING_TTL).ends_with("; Secure"));
+    }
+
+    #[test]
+    fn per_ip_login_rate_limit_does_not_lock_out_other_clients() {
+        let hub = LoginHub::new(
+            "https://idp.example.com".into(),
+            "client-id".into(),
+            "https://gw.example.com/v1/login/callback".into(),
+            None,
+        );
+        let now = Instant::now();
+        let ip_a: IpAddr = "198.51.100.1".parse().unwrap();
+        let ip_b: IpAddr = "198.51.100.2".parse().unwrap();
+        for _ in 0..MAX_LOGIN_STARTS_PER_WINDOW {
+            assert!(hub.allow_login_start(Some(ip_a), now));
+        }
+        assert!(
+            !hub.allow_login_start(Some(ip_a), now),
+            "IP A must be rate-limited after 30 starts"
+        );
+        assert!(
+            hub.allow_login_start(Some(ip_b), now),
+            "IP B must not be locked out by IP A"
+        );
     }
 }

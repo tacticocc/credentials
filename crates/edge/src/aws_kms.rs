@@ -8,9 +8,63 @@
 
 use base64::Engine;
 use credentials_crypto::{CryptoError, KekContext, RootKeyProvider, RootKeyState};
+use reqwest::header::HeaderValue;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
+
+#[derive(Serialize)]
+struct KmsEncryptReq<'a> {
+    #[serde(rename = "KeyId")]
+    key_id: &'a str,
+    #[serde(rename = "Plaintext")]
+    plaintext: &'a str,
+    #[serde(rename = "EncryptionContext")]
+    encryption_context: std::collections::BTreeMap<&'static str, String>,
+}
+
+#[derive(Deserialize)]
+struct KmsEncryptResp {
+    #[serde(rename = "CiphertextBlob")]
+    ciphertext_blob: String,
+}
+
+#[derive(Serialize)]
+struct KmsDecryptReq<'a> {
+    #[serde(rename = "KeyId")]
+    key_id: &'a str,
+    #[serde(rename = "CiphertextBlob")]
+    ciphertext_blob: &'a str,
+    #[serde(rename = "EncryptionContext")]
+    encryption_context: std::collections::BTreeMap<&'static str, String>,
+}
+
+#[derive(Deserialize)]
+struct KmsDecryptResp {
+    #[serde(rename = "Plaintext")]
+    plaintext: Option<String>,
+}
+
+impl Drop for KmsDecryptResp {
+    fn drop(&mut self) {
+        if let Some(p) = &mut self.plaintext {
+            p.zeroize();
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct KmsErrorResp {
+    #[serde(rename = "__type")]
+    error_type: Option<String>,
+}
+
+fn sensitive_header(value: &str) -> Result<HeaderValue, CryptoError> {
+    let mut hv = HeaderValue::from_str(value).map_err(|_| CryptoError::CorruptStore)?;
+    hv.set_sensitive(true);
+    Ok(hv)
+}
 
 #[derive(Debug)]
 pub struct KmsError;
@@ -65,17 +119,15 @@ impl AwsKms {
         self
     }
 
-    fn call(
+    fn call_raw(
         &self,
         target: &str,
-        body: serde_json::Value,
-    ) -> Result<serde_json::Value, CryptoError> {
+        payload: Zeroizing<Vec<u8>>,
+    ) -> Result<(reqwest::StatusCode, Zeroizing<Vec<u8>>), CryptoError> {
         let url = self.endpoint.as_str();
         if !crate::net::is_secure_url(url) {
             return Err(CryptoError::RootKeyUnavailable);
         }
-        let payload =
-            Zeroizing::new(serde_json::to_vec(&body).map_err(|_| CryptoError::CorruptStore)?);
         let token = self.session_token.as_ref().map(|token| token.as_str());
         let http = self.http.clone().ok_or(CryptoError::Io)?;
         std::thread::scope(|scope| {
@@ -99,35 +151,50 @@ impl AwsKms {
                                 &amz_date,
                                 &date_stamp,
                             );
+                            let auth_hdr = sensitive_header(&auth)?;
                             let mut request = http
                                 .post(url)
                                 .header("Content-Type", "application/x-amz-json-1.1")
                                 .header("X-Amz-Target", format!("TrentService.{target}"))
                                 .header("X-Amz-Date", amz_date)
-                                .header("Authorization", auth);
+                                .header("Authorization", auth_hdr);
                             if let Some(token) = token {
-                                request = request.header("X-Amz-Security-Token", token);
+                                let token_hdr = sensitive_header(token)?;
+                                request = request.header("X-Amz-Security-Token", token_hdr);
                             }
+                            let response = request
+                                .body(payload.to_vec())
+                                .send()
+                                .await
+                                .map_err(|_| CryptoError::Io)?;
+                            let status = response.status();
                             let response_bytes = Zeroizing::new(
-                                request
-                                    .body(payload.to_vec())
-                                    .send()
-                                    .await
-                                    .map_err(|_| CryptoError::Io)?
-                                    .error_for_status()
-                                    .map_err(|_| CryptoError::RootKeyUnavailable)?
+                                response
                                     .bytes()
                                     .await
                                     .map_err(|_| CryptoError::CorruptStore)?
                                     .to_vec(),
                             );
-                            serde_json::from_slice(&response_bytes)
-                                .map_err(|_| CryptoError::CorruptStore)
+                            Ok((status, response_bytes))
                         })
                 })
                 .join()
                 .unwrap_or(Err(CryptoError::Io))
         })
+    }
+
+    fn call(
+        &self,
+        target: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, CryptoError> {
+        let payload =
+            Zeroizing::new(serde_json::to_vec(&body).map_err(|_| CryptoError::CorruptStore)?);
+        let (status, response_bytes) = self.call_raw(target, payload)?;
+        if !status.is_success() {
+            return Err(CryptoError::RootKeyUnavailable);
+        }
+        serde_json::from_slice(&response_bytes).map_err(|_| CryptoError::CorruptStore)
     }
 }
 
@@ -150,20 +217,23 @@ impl RootKeyProvider for AwsKms {
         plaintext: &[u8],
         context: &KekContext,
     ) -> Result<Vec<u8>, CryptoError> {
-        let value = self.call(
-            "Encrypt",
-            serde_json::json!({
-                "KeyId": key_ref,
-                "Plaintext": base64::engine::general_purpose::STANDARD.encode(plaintext),
-                "EncryptionContext": context_map(context),
-            }),
-        )?;
-        let blob = value
-            .get("CiphertextBlob")
-            .and_then(|v| v.as_str())
-            .ok_or(CryptoError::CorruptStore)?;
+        let encoded_plain =
+            Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(plaintext));
+        let req = KmsEncryptReq {
+            key_id: key_ref,
+            plaintext: encoded_plain.as_str(),
+            encryption_context: context_btree(context),
+        };
+        let payload =
+            Zeroizing::new(serde_json::to_vec(&req).map_err(|_| CryptoError::CorruptStore)?);
+        let (status, response_bytes) = self.call_raw("Encrypt", payload)?;
+        if !status.is_success() {
+            return Err(CryptoError::RootKeyUnavailable);
+        }
+        let parsed: KmsEncryptResp =
+            serde_json::from_slice(&response_bytes).map_err(|_| CryptoError::CorruptStore)?;
         base64::engine::general_purpose::STANDARD
-            .decode(blob)
+            .decode(parsed.ciphertext_blob)
             .map_err(|_| CryptoError::CorruptStore)
     }
 
@@ -173,17 +243,23 @@ impl RootKeyProvider for AwsKms {
         blob: &[u8],
         context: &KekContext,
     ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
-        let value = self.call(
-            "Decrypt",
-            serde_json::json!({
-                "KeyId": key_ref,
-                "CiphertextBlob": base64::engine::general_purpose::STANDARD.encode(blob),
-                "EncryptionContext": context_map(context),
-            }),
-        )?;
-        let plain = value
-            .get("Plaintext")
-            .and_then(|v| v.as_str())
+        let encoded_blob = base64::engine::general_purpose::STANDARD.encode(blob);
+        let req = KmsDecryptReq {
+            key_id: key_ref,
+            ciphertext_blob: encoded_blob.as_str(),
+            encryption_context: context_btree(context),
+        };
+        let payload =
+            Zeroizing::new(serde_json::to_vec(&req).map_err(|_| CryptoError::CorruptStore)?);
+        let (status, response_bytes) = self.call_raw("Decrypt", payload)?;
+        if !status.is_success() {
+            return Err(CryptoError::RootKeyUnavailable);
+        }
+        let parsed: KmsDecryptResp =
+            serde_json::from_slice(&response_bytes).map_err(|_| CryptoError::CorruptStore)?;
+        let plain = parsed
+            .plaintext
+            .as_deref()
             .ok_or(CryptoError::CorruptStore)?;
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(plain)
@@ -209,7 +285,26 @@ impl RootKeyProvider for AwsKms {
     }
 
     fn root_key_state(&self, key_ref: &str) -> Result<RootKeyState, CryptoError> {
-        let value = self.call("DescribeKey", serde_json::json!({"KeyId": key_ref}))?;
+        let payload = Zeroizing::new(
+            serde_json::to_vec(&serde_json::json!({"KeyId": key_ref}))
+                .map_err(|_| CryptoError::CorruptStore)?,
+        );
+        let (status, response_bytes) = self.call_raw("DescribeKey", payload)?;
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            if let Ok(err_resp) = serde_json::from_slice::<KmsErrorResp>(&response_bytes) {
+                if let Some(ty) = err_resp.error_type.as_deref() {
+                    if ty == "NotFoundException" || ty.ends_with("#NotFoundException") {
+                        return Ok(RootKeyState::Destroyed);
+                    }
+                }
+            }
+            return Err(CryptoError::RootKeyUnavailable);
+        }
+        if !status.is_success() {
+            return Err(CryptoError::RootKeyUnavailable);
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&response_bytes).map_err(|_| CryptoError::CorruptStore)?;
         let state = value
             .pointer("/KeyMetadata/KeyState")
             .and_then(|v| v.as_str())
@@ -225,6 +320,7 @@ impl RootKeyProvider for AwsKms {
                     not_before_unix: deletion_date,
                 })
             }
+            "Deleted" => Ok(RootKeyState::Destroyed),
             "Disabled" | "PendingReplicaDeletion" | "Unavailable" => {
                 Err(CryptoError::RootKeyUnavailable)
             }
@@ -240,13 +336,13 @@ impl RootKeyProvider for AwsKms {
     }
 }
 
-fn context_map(context: &KekContext) -> serde_json::Value {
-    serde_json::json!({
-        "purpose": "credentials.kek.v1",
-        "workspace_id": context.workspace_id.to_string(),
-        "kek_id": context.kek_id.to_string(),
-        "kek_version": context.kek_version.to_string(),
-    })
+fn context_btree(context: &KekContext) -> std::collections::BTreeMap<&'static str, String> {
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("purpose", "credentials.kek.v1".to_owned());
+    map.insert("workspace_id", context.workspace_id.to_string());
+    map.insert("kek_id", context.kek_id.to_string());
+    map.insert("kek_version", context.kek_version.to_string());
+    map
 }
 
 /// Key policy for a customer-held KMS key.
@@ -778,5 +874,64 @@ mod tests {
             hash,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    #[test]
+    fn root_key_state_maps_enabled_pending_deleted_not_found_and_access_denied() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let responses: Vec<(&'static str, &'static str)> = vec![
+            ("200 OK", r#"{"KeyMetadata":{"KeyState":"Enabled"}}"#),
+            (
+                "200 OK",
+                r#"{"KeyMetadata":{"KeyState":"PendingDeletion","DeletionDate":1700001234.0}}"#,
+            ),
+            ("200 OK", r#"{"KeyMetadata":{"KeyState":"Deleted"}}"#),
+            (
+                "400 Bad Request",
+                r#"{"__type":"NotFoundException","message":"Key not found"}"#,
+            ),
+            (
+                "400 Bad Request",
+                r#"{"__type":"com.amazonaws.kms#NotFoundException","message":"Key not found"}"#,
+            ),
+            (
+                "400 Bad Request",
+                r#"{"__type":"AccessDeniedException","message":"Denied"}"#,
+            ),
+        ];
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/x-amz-json-1.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let kms = AwsKms::new(format!("http://{addr}"), "us-east-1", "test", "test");
+        assert_eq!(kms.root_key_state("k1").unwrap(), RootKeyState::Active);
+        assert_eq!(
+            kms.root_key_state("k2").unwrap(),
+            RootKeyState::Pending {
+                not_before_unix: 1_700_001_234
+            }
+        );
+        assert_eq!(kms.root_key_state("k3").unwrap(), RootKeyState::Destroyed);
+        assert_eq!(kms.root_key_state("k4").unwrap(), RootKeyState::Destroyed);
+        assert_eq!(kms.root_key_state("k5").unwrap(), RootKeyState::Destroyed);
+        assert!(matches!(
+            kms.root_key_state("k6"),
+            Err(CryptoError::RootKeyUnavailable)
+        ));
+        server.join().unwrap();
     }
 }

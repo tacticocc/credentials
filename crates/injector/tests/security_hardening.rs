@@ -1,5 +1,6 @@
 //! End-to-end injector + gateway regression tests for C-P0-04, C-P1-01, and C-P1-07.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,10 +14,14 @@ use credentials_gateway::{
     SqlStore, Store,
 };
 use credentials_injector::{
-    authorize_grant, deliver, ensure_lease_remaining, parse_delivery_intent, verify_grant_hybrid,
-    Delivered, InjectorError, Outbound, ReplayCache, Transport, UpstreamResponse,
+    authorize_grant, deliver, ensure_lease_remaining, parse_delivery_intent, renew_crd3_oauth_seat,
+    renew_e2e_oauth_seat, verify_grant_hybrid, Delivered, HttpMethod, InjectorError,
+    OAuthTokenResponse, OAuthTokenTransport, Outbound, ReplayCache, ReqwestOAuthTransport,
+    ReqwestTransport, Transport, UpstreamResponse,
 };
+use url::Url;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 struct TempDir(std::path::PathBuf);
 
@@ -163,6 +168,7 @@ async fn c_p0_04_oauth_bundle_extracts_access_token_only_and_blocks_refresh_refl
                 encapsulation: sealed.encapsulation,
                 plaintext_len: sealed.plaintext_len,
                 dek_wrap_alg: Some(KemSuiteId::X25519MlKem768Hqc192.crd3_wrap_alg().into()),
+                secret_format: Some("oauth_bundle_v1".into()),
             },
         )
         .await
@@ -380,6 +386,7 @@ async fn c_p1_01_pre_rotation_e2e_secret_opens_under_retired_workspace_key() {
                 encapsulation: sealed.encapsulation,
                 plaintext_len: sealed.plaintext_len,
                 dek_wrap_alg: None,
+                secret_format: None,
             },
         )
         .await
@@ -484,4 +491,148 @@ fn c_p1_07_ensure_lease_remaining_rejects_short_lease() {
     assert!(ensure_lease_remaining(now - 10, now).is_err());
     assert!(ensure_lease_remaining(now + 35, now).is_ok());
     assert!(ensure_lease_remaining(now + 60, now).is_ok());
+}
+
+/// C-P1-06: Both `ReqwestTransport` and `ReqwestOAuthTransport` directly reject
+/// IP literals (loopback & cloud metadata) before connecting, even when called
+/// without `proxy_url` pre-validation.
+#[tokio::test]
+async fn c_p1_06_transports_reject_ip_literals_directly() {
+    let transport = ReqwestTransport::new().unwrap();
+    let oauth_transport = ReqwestOAuthTransport::new().unwrap();
+    for raw_url in [
+        "https://127.0.0.1/v1/test",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[::1]/v1/test",
+        "http://api.openai.com/v1/test",
+    ] {
+        let url = Url::parse(raw_url).unwrap();
+        let err = transport
+            .send(Outbound {
+                method: HttpMethod::Get,
+                url: url.clone(),
+                header_name: "Authorization".into(),
+                header_value: Zeroizing::new("Bearer test".into()),
+                body: Vec::new(),
+                content_type: None,
+            })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            InjectorError::Url,
+            "ReqwestTransport must reject {raw_url}"
+        );
+
+        let oauth_err = oauth_transport
+            .exchange_refresh(&url, &[("grant_type".into(), "refresh_token".into())])
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            oauth_err,
+            InjectorError::Url,
+            "ReqwestOAuthTransport must reject {raw_url}"
+        );
+    }
+}
+
+/// C-P1-07: Both `renew_e2e_oauth_seat` and `renew_crd3_oauth_seat` enforce
+/// `ensure_lease_remaining` BEFORE calling `exchange_refresh`, proving a short
+/// lease (< 35s) never calls the upstream OAuth provider.
+#[tokio::test]
+async fn c_p1_07_short_lease_skips_upstream_oauth_refresh() {
+    struct CountingOAuth {
+        calls: AtomicUsize,
+    }
+    impl OAuthTokenTransport for CountingOAuth {
+        async fn exchange_refresh(
+            &self,
+            _token_url: &Url,
+            _form: &[(String, String)],
+        ) -> Result<OAuthTokenResponse, InjectorError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(OAuthTokenResponse {
+                access_token: Zeroizing::new("at-new".into()),
+                refresh_token: Some(Zeroizing::new("rt-new".into())),
+                expires_in: 3600,
+            })
+        }
+    }
+
+    let now = now_unix();
+    let short_lease_until = now + 34; // < 35s minimum
+    let bundle_bytes = serde_json::to_vec(&serde_json::json!({
+        "access_token": "at-old",
+        "refresh_token": "rt-old",
+        "token_url": "https://auth.openai.com/oauth/token",
+        "client_id": "client-1",
+    }))
+    .unwrap();
+    let ids = VersionIds {
+        workspace_id: Uuid::now_v7(),
+        secret_id: Uuid::now_v7(),
+        version_id: Uuid::now_v7(),
+    };
+    let counter = CountingOAuth {
+        calls: AtomicUsize::new(0),
+    };
+
+    // CRD2 E2E renewal skips exchange_refresh on short lease
+    let e2e_pair = generate_hybrid_keypair().unwrap();
+    let key_id = Uuid::now_v7();
+    let e2e_sealed = seal_e2e(
+        &e2e_pair.encapsulation_key,
+        key_id,
+        ids,
+        &bundle_bytes,
+        1024,
+    )
+    .unwrap();
+    let err1 = renew_e2e_oauth_seat(
+        e2e_pair.decapsulation_key(),
+        &e2e_pair.encapsulation_key,
+        key_id,
+        ids,
+        &e2e_sealed,
+        &counter,
+        now,
+        short_lease_until,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(err1, InjectorError::OAuthRenewal);
+    assert_eq!(counter.calls.load(Ordering::SeqCst), 0);
+
+    // CRD3 renewal skips exchange_refresh on short lease
+    let crd3_pair = kem_suite(KemSuiteId::X25519MlKem768Hqc192)
+        .generate_keypair()
+        .unwrap();
+    let crd3_sealed = seal_crd3(
+        KemSuiteId::X25519MlKem768Hqc192,
+        &crd3_pair.encapsulation_key,
+        key_id,
+        ids,
+        &bundle_bytes,
+        1024,
+    )
+    .unwrap();
+    let err2 = renew_crd3_oauth_seat(
+        KemSuiteId::X25519MlKem768Hqc192,
+        crd3_pair.decapsulation_key(),
+        &crd3_pair.encapsulation_key,
+        key_id,
+        ids,
+        &crd3_sealed,
+        &counter,
+        now,
+        short_lease_until,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(err2, InjectorError::OAuthRenewal);
+    assert_eq!(counter.calls.load(Ordering::SeqCst), 0);
 }

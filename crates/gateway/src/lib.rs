@@ -53,7 +53,9 @@ pub use service::{
     ISSUER,
 };
 pub use sql_store::SqlStore;
-pub use store::{ByosSeatRow, ByosSeatUpdate, MemoryStore, RecipientRow, Store, WrapMode};
+pub use store::{
+    ByosSeatRow, ByosSeatUpdate, MemoryStore, RecipientRow, RewrapJobRow, Store, WrapMode,
+};
 pub use tls::{
     group_code, hybrid_provider, is_hybrid, serve_tls, server_config, tls_classical_kex_total,
     HYBRID_GROUP,
@@ -78,7 +80,12 @@ pub async fn serve_with(
 ) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "credentials gateway listening");
-    axum::serve(listener, router_with_bootstrap(gateway, operator_token)).await
+    axum::serve(
+        listener,
+        router_with_bootstrap(gateway, operator_token)
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }
 
 /// Bind an ephemeral loopback port and serve in the background.
@@ -86,7 +93,11 @@ pub async fn spawn_ephemeral(gateway: Arc<Gateway>) -> std::io::Result<SocketAdd
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
-        let _ = axum::serve(listener, router(gateway)).await;
+        let _ = axum::serve(
+            listener,
+            router(gateway).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
     Ok(addr)
 }

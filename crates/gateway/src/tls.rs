@@ -205,8 +205,8 @@ pub async fn serve_tls(
         let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
             return Err(std::io::Error::other("connection limiter closed"));
         };
-        let tcp = match listener.accept().await {
-            Ok((tcp, _)) => tcp,
+        let (tcp, peer_addr) = match listener.accept().await {
+            Ok((tcp, peer_addr)) => (tcp, peer_addr),
             Err(err) => {
                 tracing::warn!(error = %err, "tls accept failed");
                 tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
@@ -232,8 +232,11 @@ pub async fn serve_tls(
                 move |request: hyper::Request<hyper::body::Incoming>| {
                     let (parts, body) = request.into_parts();
                     let body = TimedBody::new(axum::body::Body::new(body));
-                    let request =
+                    let mut request =
                         axum::extract::Request::from_parts(parts, axum::body::Body::new(body));
+                    request
+                        .extensions_mut()
+                        .insert(axum::extract::ConnectInfo(peer_addr));
                     route_request_with_timeout(app.clone(), request, HTTP_REQUEST_TIMEOUT)
                 },
             );

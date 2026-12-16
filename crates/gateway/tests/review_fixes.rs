@@ -104,6 +104,7 @@ async fn store_e2e(gateway: &Gateway, credential: &str, workspace: Uuid) -> Uuid
                 encapsulation: sealed.encapsulation,
                 plaintext_len: sealed.plaintext_len,
                 dek_wrap_alg: None,
+                secret_format: None,
             },
         )
         .await
@@ -156,7 +157,7 @@ async fn control_plane_delete_cancel_and_finalize(store: Arc<dyn Store>) {
         Some(1_700_000_000 + DELETION_RETENTION_SECS)
     );
     // Ciphertext stays until the deadline.
-    assert!(store.latest_version(secret_id).await.is_ok());
+    assert!(store.latest_version(created.id, secret_id).await.is_ok());
     assert_eq!(gateway.poll_shreds().await.unwrap(), 0);
 
     gateway
@@ -166,7 +167,7 @@ async fn control_plane_delete_cancel_and_finalize(store: Arc<dyn Store>) {
     let row = store.workspace(created.id).await.unwrap();
     assert_eq!(row.status, "active");
     assert_eq!(row.delete_after, None);
-    assert!(store.latest_version(secret_id).await.is_ok());
+    assert!(store.latest_version(created.id, secret_id).await.is_ok());
     assert!(store.workspace_key(created.id).await.is_ok());
     assert_eq!(store.list_recipients(created.id).await.unwrap().len(), 1);
 
@@ -185,7 +186,11 @@ async fn control_plane_delete_cancel_and_finalize(store: Arc<dyn Store>) {
     assert_eq!(gateway.poll_shreds().await.unwrap(), 1);
     assert_eq!(store.workspace(created.id).await.unwrap().status, "deleted");
     assert_eq!(
-        store.latest_version(secret_id).await.unwrap_err().code(),
+        store
+            .latest_version(created.id, secret_id)
+            .await
+            .unwrap_err()
+            .code(),
         "not_found"
     );
     assert_eq!(

@@ -146,6 +146,7 @@ async fn zero_knowledge_byos_failover_and_single_writer_oauth_renewal() {
                 encapsulation: primary_sealed.encapsulation.clone(),
                 plaintext_len: primary_sealed.plaintext_len,
                 dek_wrap_alg: None,
+                secret_format: Some("oauth_bundle_v1".into()),
             },
         )
         .await
@@ -180,6 +181,7 @@ async fn zero_knowledge_byos_failover_and_single_writer_oauth_renewal() {
                 encapsulation: overflow_sealed.encapsulation,
                 plaintext_len: overflow_sealed.plaintext_len,
                 dek_wrap_alg: None,
+                secret_format: None,
             },
         )
         .await
@@ -214,7 +216,7 @@ async fn zero_knowledge_byos_failover_and_single_writer_oauth_renewal() {
                 secret_format: None,
                 priority: 1,
                 enabled: true,
-                token_expires_at: Some(now + 3600),
+                token_expires_at: None,
             },
         )
         .await
@@ -369,6 +371,7 @@ async fn zero_knowledge_byos_failover_and_single_writer_oauth_renewal() {
         },
         &oauth_server,
         now,
+        lease.renewal_lease_until.unwrap(),
     )
     .await
     .unwrap();
@@ -394,6 +397,7 @@ async fn zero_knowledge_byos_failover_and_single_writer_oauth_renewal() {
                 encapsulation: renewed.sealed.encapsulation,
                 plaintext_len: renewed.sealed.plaintext_len,
                 dek_wrap_alg: None,
+                secret_format: None,
             },
         )
         .await

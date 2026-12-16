@@ -176,7 +176,7 @@ async fn stacked_seat_failover_and_429_cooldown_work_across_providers() {
                 secret_format: None,
                 priority: 0,
                 enabled: true,
-                token_expires_at: Some(NOW + 3600),
+                token_expires_at: None,
             },
         )
         .await
@@ -193,7 +193,7 @@ async fn stacked_seat_failover_and_429_cooldown_work_across_providers() {
                 secret_format: None,
                 priority: 1,
                 enabled: true,
-                token_expires_at: Some(NOW + 3600),
+                token_expires_at: None,
             },
         )
         .await
@@ -210,7 +210,7 @@ async fn stacked_seat_failover_and_429_cooldown_work_across_providers() {
                 secret_format: None,
                 priority: 0,
                 enabled: true,
-                token_expires_at: Some(NOW + 3600),
+                token_expires_at: None,
             },
         )
         .await
@@ -404,6 +404,7 @@ async fn http_seats_endpoint_is_metadata_only_and_enforces_single_writer_renewal
                 encapsulation: sealed_v1.encapsulation,
                 plaintext_len: sealed_v1.plaintext_len,
                 dek_wrap_alg: None,
+                secret_format: Some("oauth_bundle_v1".into()),
             },
         )
         .await

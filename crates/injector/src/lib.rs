@@ -40,8 +40,8 @@ pub use intent::{
 };
 pub use net::is_public_ip;
 pub use oauth::{
-    ensure_lease_remaining, renew_crd3_oauth_seat, renew_crd3_oauth_seat_with_lease,
-    renew_e2e_oauth_seat, OAuthBundle, OAuthTokenResponse, OAuthTokenTransport,
-    RenewedCrd3SeatVersion, RenewedSeatVersion, ReqwestOAuthTransport, MIN_LEASE_REMAINING_SECS,
+    ensure_lease_remaining, renew_crd3_oauth_seat, renew_e2e_oauth_seat, OAuthBundle,
+    OAuthTokenResponse, OAuthTokenTransport, RenewedCrd3SeatVersion, RenewedSeatVersion,
+    ReqwestOAuthTransport, MIN_LEASE_REMAINING_SECS,
 };
 pub use replay::ReplayCache;

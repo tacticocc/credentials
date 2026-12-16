@@ -216,6 +216,7 @@ async fn crd3_lattice_hedged_hybrid_grant_and_tamper_rejection() {
                 encapsulation: sealed.encapsulation,
                 plaintext_len: sealed.plaintext_len,
                 dek_wrap_alg: Some(KemSuiteId::X25519MlKem768Hqc192.crd3_wrap_alg().into()),
+                secret_format: None,
             },
         )
         .await
@@ -373,6 +374,7 @@ async fn zero_knowledge_crd2_to_crd3_rotation_and_rewrap() {
                 encapsulation: sealed_v1.encapsulation.clone(),
                 plaintext_len: sealed_v1.plaintext_len,
                 dek_wrap_alg: None,
+                secret_format: None,
             },
         )
         .await
@@ -423,6 +425,7 @@ async fn zero_knowledge_crd2_to_crd3_rotation_and_rewrap() {
                 encapsulation: rewrapped.encapsulation,
                 plaintext_len: rewrapped.plaintext_len,
                 dek_wrap_alg: Some(KemSuiteId::X25519MlKem768Hqc192.crd3_wrap_alg().into()),
+                secret_format: None,
             },
         )
         .await
@@ -609,6 +612,7 @@ async fn byos_seat_crd3_lattice_hedged_oauth_renewal_round_trip() {
                 encapsulation: sealed_v1.encapsulation.clone(),
                 plaintext_len: sealed_v1.plaintext_len,
                 dek_wrap_alg: Some(KemSuiteId::X25519MlKem768Hqc192.crd3_wrap_alg().into()),
+                secret_format: Some("oauth_bundle_v1".into()),
             },
         )
         .await
@@ -650,6 +654,7 @@ async fn byos_seat_crd3_lattice_hedged_oauth_renewal_round_trip() {
         &sealed_v1,
         &oauth_transport,
         now,
+        lease.renewal_lease_until.unwrap(),
     )
     .await
     .unwrap();
@@ -670,6 +675,7 @@ async fn byos_seat_crd3_lattice_hedged_oauth_renewal_round_trip() {
                 encapsulation: renewed.sealed.encapsulation,
                 plaintext_len: renewed.sealed.plaintext_len,
                 dek_wrap_alg: Some(KemSuiteId::X25519MlKem768Hqc192.crd3_wrap_alg().into()),
+                secret_format: None,
             },
         )
         .await

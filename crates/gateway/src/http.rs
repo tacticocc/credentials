@@ -152,6 +152,7 @@ fn routes() -> Router<AppState> {
         .route("/v1/login/callback", get(login::callback))
         .route("/v1/session", get(login::session))
         .route("/dashboard", get(login::dashboard))
+        .route("/dashboard.js", get(login::dashboard_js))
 }
 
 async fn health() -> StatusCode {
@@ -255,6 +256,8 @@ async fn create_workspace(
 struct SecretBody {
     name: String,
     value: String,
+    #[serde(default)]
+    secret_format: Option<String>,
     policy: PolicyBody,
 }
 
@@ -293,7 +296,7 @@ async fn create_secret(
     let value = b64std_decode(&body.value)?;
     let created: CreatedVersion = state
         .gateway
-        .create_secret(
+        .create_secret_with_format(
             credential,
             &body.name,
             &value,
@@ -306,6 +309,7 @@ async fn create_secret(
                 allow_header: body.policy.allow_header,
                 allow_env: body.policy.allow_env,
             },
+            body.secret_format.as_deref(),
         )
         .await?;
     Ok(Json(VersionResponse {
@@ -800,6 +804,8 @@ struct E2eBody {
     plaintext_len: usize,
     #[serde(default)]
     dek_wrap_alg: Option<String>,
+    #[serde(default)]
+    secret_format: Option<String>,
     policy: PolicyBody,
 }
 
@@ -836,6 +842,7 @@ async fn store_e2e_secret(
                 encapsulation: b64std_decode(&body.e2e_encapsulation)?,
                 plaintext_len: body.plaintext_len,
                 dek_wrap_alg: body.dek_wrap_alg,
+                secret_format: body.secret_format,
             },
         )
         .await?;
@@ -1086,29 +1093,25 @@ async fn acquire_byos_renewal(
     Json(body): Json<AcquireRenewalBody>,
 ) -> Result<Json<AcquireRenewalResponse>, ApiError> {
     let credential = bearer(&headers)?;
-    let row = state
+    let (row, latest_e2e) = state
         .gateway
-        .acquire_byos_renewal_lease(credential, id, &body.owner, body.lease_secs)
+        .acquire_byos_renewal_lease_with_version(credential, id, &body.owner, body.lease_secs)
         .await?;
-    let current_version = state
-        .gateway
-        .latest_byos_e2e_version(credential, id)
-        .await?
-        .and_then(|v| {
-            let enc = v.e2e_encapsulation?;
-            Some(RenewalCurrentVersion {
-                secret_id: v.secret_id,
-                version_id: v.id,
-                workspace_key_id: v.workspace_key_id,
-                dek_wrap_alg: v.sealed.dek_wrap_alg,
-                payload_nonce: b64std_encode(&v.sealed.payload_nonce),
-                payload_ciphertext: b64std_encode(&v.sealed.payload_ciphertext),
-                dek_wrap_nonce: b64std_encode(&v.sealed.dek_wrap_nonce),
-                dek_wrapped: b64std_encode(&v.sealed.dek_wrapped),
-                e2e_encapsulation: b64std_encode(&enc),
-                plaintext_len: v.sealed.plaintext_len,
-            })
-        });
+    let current_version = latest_e2e.and_then(|v| {
+        let enc = v.e2e_encapsulation?;
+        Some(RenewalCurrentVersion {
+            secret_id: v.secret_id,
+            version_id: v.id,
+            workspace_key_id: v.workspace_key_id,
+            dek_wrap_alg: v.sealed.dek_wrap_alg,
+            payload_nonce: b64std_encode(&v.sealed.payload_nonce),
+            payload_ciphertext: b64std_encode(&v.sealed.payload_ciphertext),
+            dek_wrap_nonce: b64std_encode(&v.sealed.dek_wrap_nonce),
+            dek_wrapped: b64std_encode(&v.sealed.dek_wrapped),
+            e2e_encapsulation: b64std_encode(&enc),
+            plaintext_len: v.sealed.plaintext_len,
+        })
+    });
     Ok(Json(AcquireRenewalResponse {
         seat_id: row.id,
         fence: row.renewal_fence,
@@ -1183,6 +1186,7 @@ async fn commit_byos_renewal(
                 encapsulation: b64std_decode(&body.e2e_encapsulation)?,
                 plaintext_len: body.plaintext_len,
                 dek_wrap_alg: body.dek_wrap_alg,
+                secret_format: None,
             },
         )
         .await?;

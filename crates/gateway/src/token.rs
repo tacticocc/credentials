@@ -657,7 +657,8 @@ mod tests {
             .verify_with_policy(&classical_tok, iss, AUDIENCE, 150, false)
             .is_ok());
 
-        // Wrong typ header is rejected.
+        // Wrong typ header is rejected (signed directly as a valid hybrid JWT signature,
+        // without GRANT_PREFIX, proving rejection is specifically due to typ != "JWT").
         let bad_header = serde_json::json!({
             "alg": "Ed25519+ML-DSA-65",
             "typ": "dpop+jwt",
@@ -666,7 +667,9 @@ mod tests {
         let parts: Vec<&str> = hybrid_tok.split('.').collect();
         let bad_h = b64url_encode(&serde_json::to_vec(&bad_header).unwrap());
         let bad_input = format!("{bad_h}.{}", parts[1]);
-        let bad_sig = signer.sign_grant_pq(bad_input.as_bytes()).unwrap();
+        let bad_sig = sig_suite(SigSuiteId::Ed25519MlDsa65)
+            .sign(signer.grant_pq.secret_key(), bad_input.as_bytes())
+            .unwrap();
         let bad_tok = format!("{bad_input}.{}", b64url_encode(&bad_sig));
         assert!(signer
             .verify_with_policy(&bad_tok, iss, AUDIENCE, 150, true)

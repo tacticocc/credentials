@@ -6,8 +6,54 @@
 
 use base64::Engine;
 use credentials_crypto::{CryptoError, KekContext, RootKeyProvider, RootKeyState};
+use reqwest::header::HeaderValue;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
+
+#[derive(Serialize)]
+struct VaultEncryptReq<'a> {
+    plaintext: &'a str,
+    context: &'a str,
+}
+
+#[derive(Deserialize)]
+struct VaultEncryptResp {
+    data: VaultEncryptData,
+}
+
+#[derive(Deserialize)]
+struct VaultEncryptData {
+    ciphertext: String,
+}
+
+#[derive(Serialize)]
+struct VaultDecryptReq<'a> {
+    ciphertext: &'a str,
+    context: &'a str,
+}
+
+#[derive(Deserialize)]
+struct VaultDecryptResp {
+    data: VaultDecryptData,
+}
+
+#[derive(Deserialize)]
+struct VaultDecryptData {
+    plaintext: String,
+}
+
+impl Drop for VaultDecryptData {
+    fn drop(&mut self) {
+        self.plaintext.zeroize();
+    }
+}
+
+fn sensitive_header(value: &str) -> Result<HeaderValue, CryptoError> {
+    let mut hv = HeaderValue::from_str(value).map_err(|_| CryptoError::CorruptStore)?;
+    hv.set_sensitive(true);
+    Ok(hv)
+}
 
 /// Vault Transit client. The token is zeroized on drop and never printed.
 pub struct VaultTransit {
@@ -76,11 +122,11 @@ impl RootKeyProvider for VaultTransit {
     fn create_tenant_root(&self, workspace_id: Uuid) -> Result<String, CryptoError> {
         let name = Self::key_name(workspace_id);
         let url = self.url("keys", &name)?;
-        let token = self.token.as_str();
+        let token_hdr = sensitive_header(self.token.as_str())?;
         let http = self.client()?;
         Self::block(async move {
             http.post(url)
-                .header("X-Vault-Token", token)
+                .header("X-Vault-Token", token_hdr)
                 .json(&serde_json::json!({"type": "aes256-gcm96", "derived": true}))
                 .send()
                 .await
@@ -101,19 +147,18 @@ impl RootKeyProvider for VaultTransit {
         let encoded_plain =
             Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(plaintext));
         let context_b64 = kek_context_b64(context);
-        let payload = Zeroizing::new(
-            serde_json::to_vec(&serde_json::json!({
-                "plaintext": encoded_plain.as_str(),
-                "context": context_b64,
-            }))
-            .map_err(|_| CryptoError::CorruptStore)?,
-        );
-        let token = self.token.as_str();
+        let req_body = VaultEncryptReq {
+            plaintext: encoded_plain.as_str(),
+            context: context_b64.as_str(),
+        };
+        let payload =
+            Zeroizing::new(serde_json::to_vec(&req_body).map_err(|_| CryptoError::CorruptStore)?);
+        let token_hdr = sensitive_header(self.token.as_str())?;
         let http = self.client()?;
         let text = Self::block(async move {
-            let value: serde_json::Value = http
+            let parsed: VaultEncryptResp = http
                 .post(url)
-                .header("X-Vault-Token", token)
+                .header("X-Vault-Token", token_hdr)
                 .header("Content-Type", "application/json")
                 .body(payload.to_vec())
                 .send()
@@ -124,11 +169,7 @@ impl RootKeyProvider for VaultTransit {
                 .json()
                 .await
                 .map_err(|_| CryptoError::CorruptStore)?;
-            value
-                .pointer("/data/ciphertext")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned)
-                .ok_or(CryptoError::CorruptStore)
+            Ok(parsed.data.ciphertext)
         })?;
         Ok(text.into_bytes())
     }
@@ -142,17 +183,19 @@ impl RootKeyProvider for VaultTransit {
         let ciphertext = std::str::from_utf8(blob).map_err(|_| CryptoError::CorruptStore)?;
         let url = self.url("decrypt", key_ref)?;
         let context_b64 = kek_context_b64(context);
-        let body = serde_json::json!({
-            "ciphertext": ciphertext,
-            "context": context_b64,
-        });
-        let token = self.token.as_str();
+        let req_body = VaultDecryptReq {
+            ciphertext,
+            context: context_b64.as_str(),
+        };
+        let payload = serde_json::to_vec(&req_body).map_err(|_| CryptoError::CorruptStore)?;
+        let token_hdr = sensitive_header(self.token.as_str())?;
         let http = self.client()?;
         let plain = Self::block(async move {
-            let mut raw = Zeroizing::new(
+            let raw = Zeroizing::new(
                 http.post(url)
-                    .header("X-Vault-Token", token)
-                    .json(&body)
+                    .header("X-Vault-Token", token_hdr)
+                    .header("Content-Type", "application/json")
+                    .body(payload)
                     .send()
                     .await
                     .map_err(|_| CryptoError::Io)?
@@ -163,18 +206,10 @@ impl RootKeyProvider for VaultTransit {
                     .map_err(|_| CryptoError::CorruptStore)?
                     .to_vec(),
             );
-            let value: serde_json::Value =
+            let parsed: VaultDecryptResp =
                 serde_json::from_slice(&raw).map_err(|_| CryptoError::CorruptStore)?;
-            raw.clear();
-            let encoded = Zeroizing::new(
-                value
-                    .pointer("/data/plaintext")
-                    .and_then(|v| v.as_str())
-                    .ok_or(CryptoError::CorruptStore)?
-                    .to_owned(),
-            );
             base64::engine::general_purpose::STANDARD
-                .decode(encoded.as_str())
+                .decode(parsed.data.plaintext.as_str())
                 .map_err(|_| CryptoError::CorruptStore)
         })?;
         Ok(zeroize::Zeroizing::new(plain))
@@ -194,12 +229,12 @@ impl RootKeyProvider for VaultTransit {
 
     fn root_key_state(&self, key_ref: &str) -> Result<RootKeyState, CryptoError> {
         let url = self.url("keys", key_ref)?;
-        let token = self.token.as_str();
+        let token_hdr = sensitive_header(self.token.as_str())?;
         let http = self.client()?;
         Self::block(async move {
             let response = http
                 .get(url)
-                .header("X-Vault-Token", token)
+                .header("X-Vault-Token", token_hdr)
                 .send()
                 .await
                 .map_err(|_| CryptoError::Io)?;

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -40,8 +41,8 @@ pub struct DpopKey {
 
 impl DpopKey {
     pub fn generate() -> Self {
-        let mut seed = [0u8; 32];
-        getrandom::fill(&mut seed).expect("os randomness");
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *seed).expect("os randomness");
         let signing = SigningKey::from_bytes(&seed);
         let x_b64 = b64url(&signing.verifying_key().to_bytes());
         Self { signing, x_b64 }
@@ -278,14 +279,13 @@ impl CredentialsClient {
             body["content_type"] = serde_json::Value::from(content_type);
         }
         let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| ClientError::Decode)?,
-        );
-        headers.insert(
-            "dpop",
-            HeaderValue::from_str(dpop).map_err(|_| ClientError::Decode)?,
-        );
+        let mut auth_val =
+            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| ClientError::Decode)?;
+        auth_val.set_sensitive(true);
+        headers.insert(AUTHORIZATION, auth_val);
+        let mut dpop_val = HeaderValue::from_str(dpop).map_err(|_| ClientError::Decode)?;
+        dpop_val.set_sensitive(true);
+        headers.insert("dpop", dpop_val);
         self.send(
             self.http
                 .post(format!("{}/v1/inject", self.base))
@@ -413,10 +413,9 @@ impl CredentialsClient {
     fn auth(&self) -> Option<HeaderMap> {
         let credential = self.credential.as_ref()?;
         let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {credential}")).ok()?,
-        );
+        let mut auth_val = HeaderValue::from_str(&format!("Bearer {credential}")).ok()?;
+        auth_val.set_sensitive(true);
+        headers.insert(AUTHORIZATION, auth_val);
         Some(headers)
     }
 

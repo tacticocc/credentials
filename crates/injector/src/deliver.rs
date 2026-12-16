@@ -83,6 +83,11 @@ impl ReqwestTransport {
 
 impl Transport for ReqwestTransport {
     async fn send(&self, request: Outbound) -> Result<UpstreamResponse, InjectorError> {
+        if request.url.scheme() != "https"
+            || !matches!(request.url.host(), Some(url::Host::Domain(_)))
+        {
+            return Err(InjectorError::Url);
+        }
         let method = match request.method {
             HttpMethod::Get => reqwest::Method::GET,
             HttpMethod::Head => reqwest::Method::HEAD,

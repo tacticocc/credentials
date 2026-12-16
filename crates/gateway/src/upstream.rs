@@ -205,8 +205,13 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
         || ip.is_loopback()
         || ip.is_multicast()
         || (segments[0] & 0xffc0) == 0xfe80
+        || (segments[0] & 0xffc0) == 0xfec0
         || (segments[0] & 0xfe00) == 0xfc00
         || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        || (segments[0] == 0x2001 && segments[1] == 0x0000)
+        || segments[0] == 0x2002
+        || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001)
+        || segments[..4] == [0x0100, 0, 0, 0]
         // IPv4-compatible ::a.b.c.d (deprecated) and the rest of ::/96.
         || segments[..6] == [0, 0, 0, 0, 0, 0])
 }
@@ -328,6 +333,11 @@ mod tests {
             "::ffff:10.0.0.1",
             "::ffff:169.254.169.254",
             "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::127.0.0.1",
+            "100::1",
+            "2001::1",
+            "2002:7f00:1::1",
+            "fec0::1",
         ] {
             assert!(!is_public_ip(ip(text)), "{text} was treated as public");
         }

@@ -21,5 +21,18 @@ CREATE UNIQUE INDEX workspace_keys_active
     WHERE active = 1;
 
 ALTER TABLE secret_versions ADD COLUMN workspace_key_id text;
+
+-- Backfill pre-upgrade E2E secret versions with their workspace's active key
+-- so rotating the workspace key later never strands pre-0008 ciphertexts.
+UPDATE secret_versions
+SET workspace_key_id = (
+    SELECT wk.id
+    FROM workspace_keys wk
+    WHERE wk.workspace_id = secret_versions.workspace_id
+      AND wk.active = 1
+    LIMIT 1
+)
+WHERE wrap_mode = 'e2e' AND workspace_key_id IS NULL;
+
 ALTER TABLE secrets ADD COLUMN secret_format text NOT NULL DEFAULT 'raw';
 ALTER TABLE byos_seats ADD COLUMN secret_format text NOT NULL DEFAULT 'raw';

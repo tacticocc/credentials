@@ -194,6 +194,10 @@ impl OAuthTokenTransport for ReqwestOAuthTransport {
         token_url: &Url,
         form: &[(String, String)],
     ) -> Result<OAuthTokenResponse, InjectorError> {
+        if token_url.scheme() != "https" || !matches!(token_url.host(), Some(url::Host::Domain(_)))
+        {
+            return Err(InjectorError::Url);
+        }
         let encoded_bytes = {
             let mut encoded = form_urlencoded::Serializer::new(String::new());
             for (key, value) in form {
@@ -216,26 +220,23 @@ impl OAuthTokenTransport for ReqwestOAuthTransport {
         if !response.status().is_success() {
             return Err(InjectorError::OAuthRenewal);
         }
-        let mut body = Vec::new();
+        let mut body = Zeroizing::new(Vec::new());
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|_| InjectorError::Transport)?
         {
             if body.len().saturating_add(chunk.len()) > MAX_OAUTH_RESPONSE_BYTES {
-                body.zeroize();
                 return Err(InjectorError::ResponseTooLarge);
             }
             body.extend_from_slice(&chunk);
         }
-        let mut parsed: WireTokenResponse = serde_json::from_slice(&body).map_err(|_| {
-            body.zeroize();
-            InjectorError::OAuthRenewal
-        })?;
-        body.zeroize();
+        let mut parsed: WireTokenResponse =
+            serde_json::from_slice(&body).map_err(|_| InjectorError::OAuthRenewal)?;
         let access_token = parsed
             .access_token
             .take()
+            .map(Zeroizing::new)
             .filter(|s| !s.is_empty())
             .ok_or(InjectorError::OAuthRenewal)?;
         let expires_in = parsed
@@ -245,10 +246,10 @@ impl OAuthTokenTransport for ReqwestOAuthTransport {
         let refresh_token = parsed
             .refresh_token
             .take()
-            .filter(|s| !s.is_empty())
-            .map(Zeroizing::new);
+            .map(Zeroizing::new)
+            .filter(|s| !s.is_empty());
         Ok(OAuthTokenResponse {
-            access_token: Zeroizing::new(access_token),
+            access_token,
             refresh_token,
             expires_in,
         })
@@ -286,7 +287,9 @@ pub async fn renew_e2e_oauth_seat<T: OAuthTokenTransport>(
     current_sealed: &E2eSealed,
     transport: &T,
     now_unix: u64,
+    lease_until: u64,
 ) -> Result<RenewedSeatVersion, InjectorError> {
+    ensure_lease_remaining(lease_until, now_unix)?;
     let plaintext = open_e2e(decapsulation_key, current_sealed, current_ids)
         .map_err(|_| InjectorError::Open)?;
     let bundle = OAuthBundle::from_json_bytes(&plaintext)?;
@@ -363,11 +366,11 @@ pub fn ensure_lease_remaining(lease_until: u64, now_unix: u64) -> Result<(), Inj
     Ok(())
 }
 
-/// Same as [`renew_crd3_oauth_seat`], but checks [`ensure_lease_remaining`]
-/// before calling the upstream provider so a nearly expired lease never burns
-/// a rotating refresh token.
+/// Open a sealed CRD3 OAuth seat bundle, verify sufficient renewal lease time
+/// remains, exchange its refresh token with the provider, and re-seal the
+/// rotated bundle under a fresh CRD3 version id.
 #[allow(clippy::too_many_arguments)]
-pub async fn renew_crd3_oauth_seat_with_lease<T: OAuthTokenTransport>(
+pub async fn renew_crd3_oauth_seat<T: OAuthTokenTransport>(
     suite: KemSuiteId,
     decapsulation_key: &[u8],
     encapsulation_key: &[u8],
@@ -379,32 +382,6 @@ pub async fn renew_crd3_oauth_seat_with_lease<T: OAuthTokenTransport>(
     lease_until: u64,
 ) -> Result<RenewedCrd3SeatVersion, InjectorError> {
     ensure_lease_remaining(lease_until, now_unix)?;
-    renew_crd3_oauth_seat(
-        suite,
-        decapsulation_key,
-        encapsulation_key,
-        workspace_key_id,
-        current_ids,
-        current_sealed,
-        transport,
-        now_unix,
-    )
-    .await
-}
-
-/// Open a sealed CRD3 OAuth seat bundle, exchange its refresh token with the
-/// provider, and re-seal the rotated bundle under a fresh CRD3 version id.
-#[allow(clippy::too_many_arguments)]
-pub async fn renew_crd3_oauth_seat<T: OAuthTokenTransport>(
-    suite: KemSuiteId,
-    decapsulation_key: &[u8],
-    encapsulation_key: &[u8],
-    workspace_key_id: Uuid,
-    current_ids: VersionIds,
-    current_sealed: &Crd3Sealed,
-    transport: &T,
-    now_unix: u64,
-) -> Result<RenewedCrd3SeatVersion, InjectorError> {
     let plaintext = open_crd3(decapsulation_key, current_sealed, current_ids)
         .map_err(|_| InjectorError::Open)?;
     let bundle = OAuthBundle::from_json_bytes(&plaintext)?;
