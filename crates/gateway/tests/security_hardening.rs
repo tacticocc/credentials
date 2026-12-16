@@ -1457,7 +1457,7 @@ async fn c_p1_02_postgres_force_rls_enforced_under_nobypassrls_role() {
                 CREATE ROLE rls_tester LOGIN PASSWORD 'rls_tester' NOSUPERUSER NOBYPASSRLS;
             END IF;
         END $$;
-        GRANT USAGE ON SCHEMA public TO rls_tester;
+        GRANT USAGE, CREATE ON SCHEMA public TO rls_tester;
         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO rls_tester;",
     )
     .execute(&admin_pool)
