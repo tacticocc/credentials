@@ -330,6 +330,7 @@ impl SqlStore {
             {
                 if let Some(path) = sqlite_file_path(url) {
                     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                    let path = std::path::Path::new(path);
                     if let Some(parent) = path.parent() {
                         if !parent.as_os_str().is_empty() {
                             std::fs::create_dir_all(parent)
@@ -340,11 +341,11 @@ impl SqlStore {
                         .write(true)
                         .create_new(true)
                         .mode(0o600)
-                        .open(&path)
+                        .open(path)
                     {
                         Ok(_) => {}
                         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
                                 .map_err(|_| ApiError::StoreUnavailable)?;
                         }
                         Err(_) => return Err(ApiError::StoreUnavailable),
