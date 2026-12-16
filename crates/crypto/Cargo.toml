@@ -13,7 +13,7 @@ test-util = []
 
 [dependencies]
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
-argon2 = { version = "0.5", features = ["zeroize"] }
+argon2 = { version = "0.6", features = ["zeroize"] }
 ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
 getrandom = "0.4.3"
 hqc-kem = "0.1.0-rc.2"
