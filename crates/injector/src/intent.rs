@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::grant::{
     content_type, env_name, header_format, header_name, proxy_url, GrantDelivery, HttpMethod,
-    VerifiedGrant,
+    SecretFormat, VerifiedGrant,
 };
 use crate::json::{str_field, u64_field, uuid_field};
 use crate::InjectorError;
@@ -68,6 +68,7 @@ pub struct DeliveryIntent {
     pub workspace_id: Uuid,
     pub secret_id: Uuid,
     pub secret_name: String,
+    pub secret_format: SecretFormat,
     pub delivery: ExpectedDelivery,
 }
 
@@ -110,6 +111,14 @@ fn parse_intent(value: &Value) -> Result<DeliveryIntent, InjectorError> {
         return Err(InjectorError::Intent);
     }
 
+    let secret_format = match object.get("secret_format") {
+        None => SecretFormat::Raw,
+        Some(raw) => raw
+            .as_str()
+            .and_then(SecretFormat::parse)
+            .ok_or(InjectorError::Intent)?,
+    };
+
     let delivery = match str_field(value, "delivery")? {
         "proxy" => {
             allowed_fields(
@@ -124,7 +133,7 @@ fn parse_intent(value: &Value) -> Result<DeliveryIntent, InjectorError> {
                     "header_name",
                     "header_format",
                 ],
-                &["methods", "url", "content_type"],
+                &["methods", "url", "content_type", "secret_format"],
             )?;
             let hosts = parse_hosts(object.get("hosts").ok_or(InjectorError::Intent)?)?;
             let methods = match object.get("methods") {
@@ -164,7 +173,7 @@ fn parse_intent(value: &Value) -> Result<DeliveryIntent, InjectorError> {
             })
         }
         "header" => {
-            exact_fields(
+            allowed_fields(
                 object,
                 &[
                     "v",
@@ -175,6 +184,7 @@ fn parse_intent(value: &Value) -> Result<DeliveryIntent, InjectorError> {
                     "header_name",
                     "header_format",
                 ],
+                &["secret_format"],
             )?;
             ExpectedDelivery::Header {
                 header_name: header_name(value)?,
@@ -182,7 +192,7 @@ fn parse_intent(value: &Value) -> Result<DeliveryIntent, InjectorError> {
             }
         }
         "env" => {
-            exact_fields(
+            allowed_fields(
                 object,
                 &[
                     "v",
@@ -192,6 +202,7 @@ fn parse_intent(value: &Value) -> Result<DeliveryIntent, InjectorError> {
                     "delivery",
                     "env_name",
                 ],
+                &["secret_format"],
             )?;
             ExpectedDelivery::Env {
                 env_name: env_name(value)?,
@@ -204,12 +215,9 @@ fn parse_intent(value: &Value) -> Result<DeliveryIntent, InjectorError> {
         workspace_id,
         secret_id,
         secret_name: secret_name.to_owned(),
+        secret_format,
         delivery,
     })
-}
-
-fn exact_fields(object: &Map<String, Value>, expected: &[&str]) -> Result<(), InjectorError> {
-    allowed_fields(object, expected, &[])
 }
 
 fn allowed_fields(
@@ -294,7 +302,8 @@ pub fn authorize_grant(
     let ids = grant.ids();
     let identity_matches = ids.workspace_id == intent.workspace_id
         && ids.secret_id == intent.secret_id
-        && grant.secret_name() == intent.secret_name;
+        && grant.secret_name() == intent.secret_name
+        && grant.secret_format() == intent.secret_format;
     let delivery_matches = match (grant.delivery(), &intent.delivery) {
         (GrantDelivery::Proxy(granted), ExpectedDelivery::Proxy(expected)) => {
             let host_allowed = expected

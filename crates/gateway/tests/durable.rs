@@ -36,7 +36,7 @@ impl Drop for Paths {
 async fn round_trip(database_url: &str, dir: &std::path::Path) {
     let keys = dir.join("keys.json");
     let signer_path = dir.join("signer.json");
-    let plaintext = b"sk-restart-value";
+    let plaintext = br#"{"access_token":"sk-restart-value","refresh_token":"rt-restart-value"}"#;
     let kms = Arc::new(DevFileRootKeys::open(&keys, DevPolicy { allow_dev: true }).unwrap());
     let signer = DevSigner::load_or_create(&signer_path, DevPolicy { allow_dev: true }).unwrap();
     let upstream = Arc::new(credentials_gateway::RecordingUpstream::new());
@@ -46,11 +46,12 @@ async fn round_trip(database_url: &str, dir: &std::path::Path) {
         Gateway::with_signer(store, kms.clone(), upstream.clone(), clock.clone(), signer).unwrap();
     let created = gateway.create_workspace().await.unwrap();
     gateway
-        .create_secret(
+        .create_secret_with_format(
             &created.credential,
             "prod/openai/api_key",
             plaintext,
             policy(),
+            Some("oauth_bundle_v1"),
         )
         .await
         .unwrap();
@@ -63,6 +64,7 @@ async fn round_trip(database_url: &str, dir: &std::path::Path) {
                 plan: "chatgpt_pro".into(),
                 account_hint: "durable@tactico.dev".into(),
                 secret_name: "prod/openai/api_key".into(),
+                secret_format: None,
                 priority: 0,
                 enabled: true,
                 token_expires_at: Some(clock.unix_secs() + 3600),

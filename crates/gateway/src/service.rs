@@ -15,7 +15,7 @@ use credentials_crypto::{
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use zeroize::Zeroizing as ZeroizingBuf;
+use zeroize::{Zeroize, Zeroizing as ZeroizingBuf};
 
 use crate::anchor::{
     checkpoint_message, AuditAnchor, MemoryAnchor, AUDIT_ANCHOR_MAX_LAG, CHECKPOINT_EVERY_EVENTS,
@@ -25,9 +25,10 @@ use crate::audit::{
     verify_agent_window, verify_chain, verify_window, AuditDraft, AuditRecord, AuditValue,
 };
 use crate::byos::{
-    renewal_recommended, validate_byos_provider, validate_metadata_field,
-    DEFAULT_RATE_LIMIT_COOLDOWN_SECS, MAX_COOLDOWN_SECS, RENEWAL_LEASE_DEFAULT_SECS,
-    RENEWAL_LEASE_MAX_SECS,
+    renewal_recommended, validate_byos_provider, validate_metadata_field, validate_secret_format,
+    AGENT_MAX_COOLDOWN_SECS, DEFAULT_RATE_LIMIT_COOLDOWN_SECS, MAX_COOLDOWN_SECS,
+    RENEWAL_LEASE_DEFAULT_SECS, RENEWAL_LEASE_MAX_SECS, RENEWAL_LEASE_MIN_SECS,
+    SECRET_FORMAT_OAUTH_BUNDLE_V1, SECRET_FORMAT_RAW,
 };
 use crate::dpop::{self, DpopKey};
 use crate::names::valid_secret_name;
@@ -141,6 +142,7 @@ pub struct Gateway {
     anchor_failed: Mutex<HashSet<Uuid>>,
     pub metrics_integrity: AtomicU64,
     unwrap_secrets: bool,
+    require_hybrid_jwt: bool,
     public_origin: Option<String>,
 }
 
@@ -194,6 +196,7 @@ pub struct CreateByosSeat {
     pub plan: String,
     pub account_hint: String,
     pub secret_name: String,
+    pub secret_format: Option<String>,
     pub priority: u32,
     pub enabled: bool,
     pub token_expires_at: Option<u64>,
@@ -207,7 +210,7 @@ pub struct ByosProxyTarget {
     pub content_type: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ByosInjectRequest {
     pub token: String,
     pub dpop: String,
@@ -221,7 +224,23 @@ pub struct ByosInjectRequest {
     pub local_channel: bool,
 }
 
-#[derive(Clone, Debug)]
+impl std::fmt::Debug for ByosInjectRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ByosInjectRequest")
+            .field("token", &"<redacted>")
+            .field("dpop", &"<redacted>")
+            .field("provider", &self.provider)
+            .field("fallback_providers", &self.fallback_providers)
+            .field("delivery", &self.delivery)
+            .field("htm", &self.htm)
+            .field("htu", &self.htu)
+            .field("local_channel", &self.local_channel)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct ByosInjectResponse {
     pub seat_id: Uuid,
     pub provider: String,
@@ -230,6 +249,21 @@ pub struct ByosInjectResponse {
     pub renewal_recommended: bool,
     pub upstream_status: u16,
     pub body: Vec<u8>,
+}
+
+impl std::fmt::Debug for ByosInjectResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ByosInjectResponse")
+            .field("seat_id", &self.seat_id)
+            .field("provider", &self.provider)
+            .field("secret_name", &self.secret_name)
+            .field("failover_depth", &self.failover_depth)
+            .field("renewal_recommended", &self.renewal_recommended)
+            .field("upstream_status", &self.upstream_status)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 /// Ciphertext columns for a secret the caller sealed. No plaintext field.
@@ -247,6 +281,9 @@ pub struct E2eSubmission {
     /// `crd3:<kem_suite>:aes256gcm` for CRD3). When `None`, defaults to CRD2
     /// for `xwing-768` workspaces or CRD3 for newer suites.
     pub dek_wrap_alg: Option<String>,
+    /// Optional secret format (`"raw"` or `"oauth_bundle_v1"`). Immutable once
+    /// persisted on version 1.
+    pub secret_format: Option<String>,
 }
 
 impl std::fmt::Debug for InjectResponse {
@@ -321,6 +358,7 @@ impl Gateway {
             anchor_failed: Mutex::new(HashSet::new()),
             metrics_integrity: AtomicU64::new(0),
             unwrap_secrets: true,
+            require_hybrid_jwt: false,
             public_origin: None,
         })
     }
@@ -362,8 +400,15 @@ impl Gateway {
             anchor_failed: Mutex::new(HashSet::new()),
             metrics_integrity: AtomicU64::new(0),
             unwrap_secrets: false,
+            require_hybrid_jwt: true,
             public_origin: None,
         })
+    }
+
+    /// Enforce hybrid `Ed25519+ML-DSA-65` agent JWTs and reject classical
+    /// `EdDSA` downgrade. Enabled by default in [`Gateway::control_plane`].
+    pub fn set_require_hybrid_jwt(&mut self, require: bool) {
+        self.require_hybrid_jwt = require;
     }
 
     pub fn set_issuer(&mut self, issuer: impl Into<String>) {
@@ -396,6 +441,15 @@ impl Gateway {
             self.signer.kid.as_str(),
             self.signer.grant_pq_public_key(),
             self.signer.root_pq_public_key(),
+        )
+    }
+
+    /// Distinct key IDs for `(legacy Ed25519, hybrid grant/session PQ, hybrid root/checkpoint PQ)`.
+    pub fn signing_kids(&self) -> (&str, &str, &str) {
+        (
+            self.signer.kid.as_str(),
+            self.signer.grant_pq_kid.as_str(),
+            self.signer.root_pq_kid.as_str(),
         )
     }
 
@@ -467,11 +521,27 @@ impl Gateway {
         value: &[u8],
         policy: DeliveryPolicy,
     ) -> Result<CreatedVersion, ApiError> {
+        self.create_secret_with_format(credential, name, value, policy, None)
+            .await
+    }
+
+    pub async fn create_secret_with_format(
+        &self,
+        credential: &str,
+        name: &str,
+        value: &[u8],
+        policy: DeliveryPolicy,
+        secret_format: Option<&str>,
+    ) -> Result<CreatedVersion, ApiError> {
         let workspace = self.authenticate_workspace(credential).await?;
         self.ensure_active(&workspace)?;
         if !valid_secret_name(name) {
             return Err(ApiError::BadRequest);
         }
+        let secret_format = match secret_format {
+            Some(raw) => validate_secret_format(raw)?,
+            None => SECRET_FORMAT_RAW.to_owned(),
+        };
         validate_policy(&policy).map_err(|_| ApiError::InvalidPolicy)?;
         if value.len() > DEFAULT_MAX_SECRET_BYTES {
             return Err(ApiError::PayloadTooLarge);
@@ -501,6 +571,7 @@ impl Gateway {
                     workspace_id: workspace.id,
                     name: name.to_owned(),
                     status: "active".to_owned(),
+                    secret_format,
                     policy,
                 },
                 VersionRow {
@@ -512,6 +583,7 @@ impl Gateway {
                     kek_id: kek_row.id,
                     wrap_mode: WrapMode::Gateway,
                     e2e_encapsulation: None,
+                    workspace_key_id: None,
                 },
                 self.audit(
                     workspace.id,
@@ -548,7 +620,7 @@ impl Gateway {
             return Err(ApiError::PayloadTooLarge);
         }
         let secret = self.store.secret_by_name(workspace.id, name).await?;
-        let latest = self.store.latest_version(secret.id).await?;
+        let latest = self.store.latest_version(workspace.id, secret.id).await?;
         let version_n = latest.version.checked_add(1).ok_or(ApiError::BadRequest)?;
         let kek_row = self.store.active_kek(workspace.id).await?;
         let kek = self.unwrap_kek(&workspace, &kek_row)?;
@@ -566,7 +638,8 @@ impl Gateway {
             DEFAULT_MAX_SECRET_BYTES,
         )
         .map_err(map_crypto)?;
-        self.store
+        let version_n = self
+            .store
             .insert_version(
                 VersionRow {
                     id: version_id,
@@ -577,6 +650,7 @@ impl Gateway {
                     kek_id: kek_row.id,
                     wrap_mode: WrapMode::Gateway,
                     e2e_encapsulation: None,
+                    workspace_key_id: None,
                 },
                 self.audit(
                     workspace.id,
@@ -637,6 +711,7 @@ impl Gateway {
             kek_id: kek_row.id,
             wrap_mode: WrapMode::E2e,
             e2e_encapsulation: Some(submitted.encapsulation),
+            workspace_key_id: Some(registered.id),
         };
         let audit = self.audit(
             workspace.id,
@@ -649,6 +724,11 @@ impl Gateway {
                 ("wrap_mode".into(), AuditValue::String("e2e".into())),
             ],
         );
+        let requested_format = submitted
+            .secret_format
+            .as_deref()
+            .map(validate_secret_format)
+            .transpose()?;
         // Only a missing secret creates one. A store error must not be read
         // as "not found", or a second row would be attempted.
         let secret = match self.store.secret_by_name(workspace.id, name).await {
@@ -661,6 +741,8 @@ impl Gateway {
                             workspace_id: workspace.id,
                             name: name.to_owned(),
                             status: "active".to_owned(),
+                            secret_format: requested_format
+                                .unwrap_or_else(|| SECRET_FORMAT_RAW.to_owned()),
                             policy,
                         },
                         version,
@@ -678,18 +760,20 @@ impl Gateway {
         if secret.id != submitted.secret_id {
             return Err(ApiError::BadRequest);
         }
+        if let Some(fmt) = requested_format {
+            if fmt != secret.secret_format {
+                return Err(ApiError::BadRequest);
+            }
+        }
         // A new version cannot change the delivery policy: the store has no
         // policy update, and the grant signs the stored policy. A caller that
         // sends a different policy is told so instead of silently ignored.
         if secret.policy != policy {
             return Err(ApiError::InvalidPolicy);
         }
-        let latest = self.store.latest_version(secret.id).await?;
-        let version_n = latest.version.checked_add(1).ok_or(ApiError::BadRequest)?;
         let mut version = version;
         version.secret_id = secret.id;
-        version.version = version_n;
-        self.store.insert_version(version, audit).await?;
+        let version_n = self.store.insert_version(version, audit).await?;
         Ok(CreatedVersion {
             secret_id: secret.id,
             version_id: submitted.version_id,
@@ -735,6 +819,7 @@ impl Gateway {
                 workspace_id: workspace.id,
                 encapsulation_key: encapsulation_key.to_vec(),
                 kem_suite: suite_id.as_str().to_owned(),
+                active: true,
             })
             .await?;
         Ok(id)
@@ -776,6 +861,7 @@ impl Gateway {
                     workspace_id: workspace.id,
                     encapsulation_key: encapsulation_key.to_vec(),
                     kem_suite: suite_id.as_str().to_owned(),
+                    active: true,
                 },
                 audit,
             )
@@ -858,7 +944,7 @@ impl Gateway {
     ) -> Result<CreatedSession, ApiError> {
         let workspace = self.authenticate_workspace(credential).await?;
         self.ensure_active(&workspace)?;
-        let agent = self.store.agent(agent_id).await?;
+        let agent = self.store.agent(workspace.id, agent_id).await?;
         if agent.workspace_id != workspace.id || agent.status != "active" {
             return Err(ApiError::NotFound);
         }
@@ -899,7 +985,12 @@ impl Gateway {
             scopes,
             jkt,
         };
-        let token = self.signer.sign(&self.issuer, &self.audience, &claims)?;
+        let token = if self.require_hybrid_jwt {
+            self.signer
+                .sign_hybrid(&self.issuer, &self.audience, &claims)?
+        } else {
+            self.signer.sign(&self.issuer, &self.audience, &claims)?
+        };
         self.store
             .append_audit(self.audit(
                 workspace.id,
@@ -920,12 +1011,14 @@ impl Gateway {
 
     pub async fn revoke_session(&self, credential: &str, session_id: Uuid) -> Result<(), ApiError> {
         let workspace = self.authenticate_workspace(credential).await?;
-        let session = self.store.session(session_id).await?;
+        let session = self.store.session(workspace.id, session_id).await?;
         if session.workspace_id != workspace.id {
             return Err(ApiError::NotFound);
         }
         let now = self.clock.unix_secs();
-        self.store.revoke_session(session_id, now).await?;
+        self.store
+            .revoke_session(workspace.id, session_id, now)
+            .await?;
         if let Some(jti) = session.token_jti {
             self.store
                 .revoke_jti(jti, workspace.id, session.expires_at)
@@ -950,9 +1043,13 @@ impl Gateway {
         htu: &str,
     ) -> Result<(WorkspaceRow, AgentClaims), ApiError> {
         let now = self.clock.unix_secs();
-        let claims = self
-            .signer
-            .verify(token, &self.issuer, &self.audience, now)?;
+        let claims = self.signer.verify_with_policy(
+            token,
+            &self.issuer,
+            &self.audience,
+            now,
+            self.require_hybrid_jwt,
+        )?;
         let workspace = self.store.workspace(claims.workspace_id).await?;
         if workspace.status != "active" {
             self.audit_or_fail(
@@ -967,10 +1064,17 @@ impl Gateway {
             .await?;
             return Err(ApiError::WorkspaceDeleting);
         }
-        if self.store.jti_is_revoked(claims.jti, now).await? {
+        if self
+            .store
+            .jti_is_revoked(claims.workspace_id, claims.jti, now)
+            .await?
+        {
             return Err(ApiError::Unauthenticated);
         }
-        let session = self.store.session(claims.session_id).await?;
+        let session = self
+            .store
+            .session(claims.workspace_id, claims.session_id)
+            .await?;
         if session.revoked_at.is_some()
             || session.workspace_id != claims.workspace_id
             || session.agent_id != claims.agent_id
@@ -986,7 +1090,10 @@ impl Gateway {
             .await?;
             return Err(ApiError::Unauthenticated);
         }
-        let agent = self.store.agent(claims.agent_id).await?;
+        let agent = self
+            .store
+            .agent(claims.workspace_id, claims.agent_id)
+            .await?;
         if agent.status != "active" {
             return Err(ApiError::Unauthenticated);
         }
@@ -1003,7 +1110,7 @@ impl Gateway {
         }
         match self
             .store
-            .claim_dpop_jti(&proof.jti, workspace.id, now + 900)
+            .claim_dpop_jti(&proof.jti, workspace.id, now.saturating_add(150))
             .await
         {
             Ok(()) => {}
@@ -1041,6 +1148,19 @@ impl Gateway {
         if secret.status != "active" {
             return Err(ApiError::BadRequest);
         }
+        let secret_format = match req.secret_format.as_deref() {
+            Some(raw) => {
+                let validated = validate_secret_format(raw)?;
+                if validated != secret.secret_format {
+                    return Err(ApiError::BadRequest);
+                }
+                validated
+            }
+            None => secret.secret_format,
+        };
+        if req.token_expires_at.is_some() && secret_format != SECRET_FORMAT_OAUTH_BUNDLE_V1 {
+            return Err(ApiError::BadRequest);
+        }
         let now = self.clock.unix_secs();
         let row = ByosSeatRow {
             id: Uuid::now_v7(),
@@ -1050,6 +1170,7 @@ impl Gateway {
             plan,
             account_hint,
             secret_name: req.secret_name.clone(),
+            secret_format,
             priority: req.priority,
             enabled: req.enabled,
             cooldown_until: None,
@@ -1171,7 +1292,7 @@ impl Gateway {
         cooldown_secs: u64,
         reason: Option<String>,
     ) -> Result<ByosSeatRow, ApiError> {
-        if cooldown_secs == 0 || cooldown_secs > MAX_COOLDOWN_SECS {
+        if cooldown_secs == 0 || cooldown_secs > AGENT_MAX_COOLDOWN_SECS {
             return Err(ApiError::BadRequest);
         }
         let (workspace, claims) = self
@@ -1231,11 +1352,36 @@ impl Gateway {
         owner: &str,
         lease_secs: Option<u64>,
     ) -> Result<ByosSeatRow, ApiError> {
+        let (seat, _) = self
+            .acquire_byos_renewal_lease_with_version(credential, seat_id, owner, lease_secs)
+            .await?;
+        Ok(seat)
+    }
+
+    /// Acquire an exclusive renewal lease and atomically return the latest E2E
+    /// ciphertext version (if any) from the same transaction.
+    pub async fn acquire_byos_renewal_lease_with_version(
+        &self,
+        credential: &str,
+        seat_id: Uuid,
+        owner: &str,
+        lease_secs: Option<u64>,
+    ) -> Result<(ByosSeatRow, Option<VersionRow>), ApiError> {
         let workspace = self.authenticate_workspace(credential).await?;
         self.ensure_active(&workspace)?;
         let owner = validate_metadata_field(owner, 128)?;
         let ttl = lease_secs.unwrap_or(RENEWAL_LEASE_DEFAULT_SECS);
-        if ttl == 0 || ttl > RENEWAL_LEASE_MAX_SECS {
+        if !(RENEWAL_LEASE_MIN_SECS..=RENEWAL_LEASE_MAX_SECS).contains(&ttl) {
+            return Err(ApiError::BadRequest);
+        }
+        let seat = self.store.byos_seat(workspace.id, seat_id).await?;
+        let secret = self
+            .store
+            .secret_by_name(workspace.id, &seat.secret_name)
+            .await?;
+        if seat.secret_format != SECRET_FORMAT_OAUTH_BUNDLE_V1
+            || secret.secret_format != SECRET_FORMAT_OAUTH_BUNDLE_V1
+        {
             return Err(ApiError::BadRequest);
         }
         let now = self.clock.unix_secs();
@@ -1252,6 +1398,45 @@ impl Gateway {
         self.store
             .acquire_byos_renewal_lease(workspace.id, seat_id, &owner, now, lease_until, audit)
             .await
+    }
+
+    /// Release an active BYOS renewal lease explicitly (for example after a
+    /// failed upstream token refresh) so another worker can retry immediately.
+    pub async fn release_byos_renewal_lease(
+        &self,
+        credential: &str,
+        seat_id: Uuid,
+        fence: u64,
+    ) -> Result<ByosSeatRow, ApiError> {
+        let workspace = self.authenticate_workspace(credential).await?;
+        self.ensure_active(&workspace)?;
+        let now = self.clock.unix_secs();
+        let audit = self.audit(
+            workspace.id,
+            None,
+            "byos.seat.renewal_released",
+            vec![("seat_id".into(), AuditValue::Uuid(seat_id))],
+        );
+        self.store
+            .release_byos_renewal_lease(workspace.id, seat_id, fence, now, audit)
+            .await
+    }
+
+    /// Fetch the latest E2E ciphertext version backing a BYOS seat (metadata +
+    /// ciphertext only; never plaintext) so an injector can renew it locally.
+    pub async fn latest_byos_e2e_version(
+        &self,
+        credential: &str,
+        seat_id: Uuid,
+    ) -> Result<Option<VersionRow>, ApiError> {
+        let workspace = self.authenticate_workspace(credential).await?;
+        let seat = self.store.byos_seat(workspace.id, seat_id).await?;
+        let secret = self
+            .store
+            .secret_by_name(workspace.id, &seat.secret_name)
+            .await?;
+        let version = self.store.latest_version(workspace.id, secret.id).await?;
+        Ok((version.wrap_mode == WrapMode::E2e).then_some(version))
     }
 
     /// Commit a rotated CRD2 E2E secret version under the active single-writer
@@ -1279,17 +1464,20 @@ impl Gateway {
             .store
             .secret_by_name(workspace.id, &seat.secret_name)
             .await?;
+        if seat.secret_format != SECRET_FORMAT_OAUTH_BUNDLE_V1
+            || secret.secret_format != SECRET_FORMAT_OAUTH_BUNDLE_V1
+        {
+            return Err(ApiError::BadRequest);
+        }
         if secret.id != submitted.secret_id {
             return Err(ApiError::BadRequest);
         }
-        let latest = self.store.latest_version(secret.id).await?;
-        let next_version = latest.version.checked_add(1).ok_or(ApiError::BadRequest)?;
         let kek_row = self.store.active_kek(workspace.id).await?;
         let version = VersionRow {
             id: submitted.version_id,
             secret_id: secret.id,
             workspace_id: workspace.id,
-            version: next_version,
+            version: 0,
             sealed: credentials_crypto::SealedSecret {
                 payload_alg: PAYLOAD_ALG.to_owned(),
                 payload_nonce: submitted.payload_nonce,
@@ -1302,6 +1490,7 @@ impl Gateway {
             kek_id: kek_row.id,
             wrap_mode: WrapMode::E2e,
             e2e_encapsulation: Some(submitted.encapsulation),
+            workspace_key_id: Some(registered.id),
         };
         let now = self.clock.unix_secs();
         let audit = self.audit(
@@ -1358,7 +1547,10 @@ impl Gateway {
         let mut skipped: u32 = 0;
         for provider in &provider_order {
             for seat in all_seats.iter().filter(|s| &s.provider == provider) {
-                if !seat.enabled || seat.cooldown_until.is_some_and(|until| until > now) {
+                if !seat.enabled
+                    || seat.cooldown_until.is_some_and(|until| until > now)
+                    || seat.token_expires_at.is_some_and(|exp| exp <= now)
+                {
                     skipped = skipped.saturating_add(1);
                     continue;
                 }
@@ -1427,7 +1619,7 @@ impl Gateway {
             .await?;
             self.ensure_anchor_fresh(workspace.id).await?;
 
-            let version = self.store.latest_version(secret.id).await?;
+            let version = self.store.latest_version(workspace.id, secret.id).await?;
             let failover_depth = prior_skipped.saturating_add(attempted_failovers);
             let recommend = renewal_recommended(&seat, now);
 
@@ -1454,6 +1646,7 @@ impl Gateway {
                         &synthetic,
                         host.as_deref(),
                         &delivery_target,
+                        &seat.secret_format,
                     )
                     .await?;
                 return Ok(ByosInjectResponse {
@@ -1470,7 +1663,7 @@ impl Gateway {
             if version.wrap_mode != WrapMode::Gateway || version.e2e_encapsulation.is_some() {
                 return Err(ApiError::DecryptFailed);
             }
-            let kek_row = self.store.kek(version.kek_id).await?;
+            let kek_row = self.store.kek(workspace.id, version.kek_id).await?;
             let kek = self.unwrap_kek(&workspace, &kek_row)?;
             let plaintext = open_secret(OpenSecret {
                 kek: &kek,
@@ -1493,12 +1686,16 @@ impl Gateway {
                 ApiError::DecryptFailed
             })?;
 
+            let (inject_value, refresh_secret) =
+                extract_inject_material(&secret.secret_format, plaintext.as_slice())?;
             let inbound = match (request.delivery, &delivery_target) {
                 (Delivery::Proxy, DeliveryTarget::Header { name, format }) => {
-                    let header_value =
-                        format_header(format, plaintext.as_slice()).ok_or(ApiError::Forbidden)?;
-                    let check_value = ZeroizingBuf::new(header_value.clone());
-                    let inbound = self
+                    let header_value = ZeroizingBuf::new(
+                        format_header(format, inject_value.as_slice())
+                            .ok_or(ApiError::Forbidden)?,
+                    );
+                    let check_value = header_value.clone();
+                    let mut inbound = self
                         .upstream
                         .forward(Outbound {
                             method: target_req.method.clone(),
@@ -1509,9 +1706,14 @@ impl Gateway {
                             content_type: target_req.content_type.clone(),
                         })
                         .await?;
-                    if reflects(&inbound.body, plaintext.as_slice())
+                    let reflected = reflects(&inbound.body, inject_value.as_slice())
+                        || reflects(&inbound.body, plaintext.as_slice())
                         || reflects(&inbound.body, check_value.as_bytes())
-                    {
+                        || refresh_secret
+                            .as_ref()
+                            .is_some_and(|r| reflects(&inbound.body, r.as_slice()));
+                    if reflected {
+                        inbound.body.zeroize();
                         let _ = self
                             .store
                             .append_audit(self.audit(
@@ -1526,8 +1728,8 @@ impl Gateway {
                     inbound
                 }
                 (Delivery::Header, DeliveryTarget::Header { name, format }) => {
-                    let value =
-                        format_header(format, plaintext.as_slice()).ok_or(ApiError::Forbidden)?;
+                    let value = format_header(format, inject_value.as_slice())
+                        .ok_or(ApiError::Forbidden)?;
                     let body = serde_json::json!({ "header_name": name, "value": value });
                     crate::upstream::Inbound {
                         status: 200,
@@ -1535,7 +1737,7 @@ impl Gateway {
                     }
                 }
                 (Delivery::Env, DeliveryTarget::Env { name: env_name }) => {
-                    let value = std::str::from_utf8(plaintext.as_slice())
+                    let value = std::str::from_utf8(inject_value.as_slice())
                         .map_err(|_| ApiError::DecryptFailed)?;
                     let body = serde_json::json!({ "env_name": env_name, "value": value });
                     crate::upstream::Inbound {
@@ -1546,7 +1748,12 @@ impl Gateway {
                 _ => return Err(ApiError::Forbidden),
             };
 
-            if matches!(request.delivery, Delivery::Proxy) && inbound.status == 429 {
+            if matches!(request.delivery, Delivery::Proxy) && matches!(inbound.status, 401 | 429) {
+                let reason = if inbound.status == 401 {
+                    "unauthorized"
+                } else {
+                    "rate_limited"
+                };
                 let cd_audit = self.audit(
                     workspace.id,
                     Some(claims.agent_id),
@@ -1554,7 +1761,7 @@ impl Gateway {
                     vec![
                         ("seat_id".into(), AuditValue::Uuid(seat.id)),
                         ("provider".into(), AuditValue::String(seat.provider.clone())),
-                        ("reason".into(), AuditValue::String("rate_limited".into())),
+                        ("reason".into(), AuditValue::String(reason.into())),
                     ],
                 );
                 let _ = self
@@ -1563,7 +1770,7 @@ impl Gateway {
                         workspace.id,
                         seat.id,
                         Some(now.saturating_add(DEFAULT_RATE_LIMIT_COOLDOWN_SECS)),
-                        Some("rate_limited".to_owned()),
+                        Some(reason.to_owned()),
                         now,
                         cd_audit,
                     )
@@ -1724,7 +1931,7 @@ impl Gateway {
         .await?;
         self.ensure_anchor_fresh(workspace.id).await?;
 
-        let version = self.store.latest_version(secret.id).await?;
+        let version = self.store.latest_version(workspace.id, secret.id).await?;
         if version.wrap_mode == WrapMode::E2e {
             return self
                 .release_ciphertext(
@@ -1735,13 +1942,14 @@ impl Gateway {
                     &request,
                     host.as_deref(),
                     &target,
+                    &secret.secret_format,
                 )
                 .await;
         }
         if version.wrap_mode != WrapMode::Gateway || version.e2e_encapsulation.is_some() {
             return Err(ApiError::DecryptFailed);
         }
-        let kek_row = self.store.kek(version.kek_id).await?;
+        let kek_row = self.store.kek(workspace.id, version.kek_id).await?;
         let kek = match self.unwrap_kek(&workspace, &kek_row) {
             Ok(kek) => kek,
             Err(err) => {
@@ -1789,12 +1997,15 @@ impl Gateway {
             }
         };
 
+        let (inject_value, refresh_secret) =
+            extract_inject_material(&secret.secret_format, plaintext.as_slice())?;
         let response = match (request.delivery, &target) {
             (Delivery::Proxy, DeliveryTarget::Header { name, format }) => {
-                let header_value =
-                    format_header(format, plaintext.as_slice()).ok_or(ApiError::Forbidden)?;
-                let check_value = ZeroizingBuf::new(header_value.clone());
-                let forwarded = self
+                let header_value = ZeroizingBuf::new(
+                    format_header(format, inject_value.as_slice()).ok_or(ApiError::Forbidden)?,
+                );
+                let check_value = header_value.clone();
+                let mut forwarded = self
                     .upstream
                     .forward(Outbound {
                         method: request.method,
@@ -1805,10 +2016,15 @@ impl Gateway {
                         content_type: request.content_type,
                     })
                     .await;
-                if let Ok(inbound) = &forwarded {
-                    if reflects(&inbound.body, plaintext.as_slice())
+                if let Ok(inbound) = &mut forwarded {
+                    let reflected = reflects(&inbound.body, inject_value.as_slice())
+                        || reflects(&inbound.body, plaintext.as_slice())
                         || reflects(&inbound.body, check_value.as_bytes())
-                    {
+                        || refresh_secret
+                            .as_ref()
+                            .is_some_and(|r| reflects(&inbound.body, r.as_slice()));
+                    if reflected {
+                        inbound.body.zeroize();
                         let _ = self
                             .store
                             .append_audit(self.audit(
@@ -1825,7 +2041,7 @@ impl Gateway {
             }
             (Delivery::Header, DeliveryTarget::Header { name, format }) => {
                 let value =
-                    format_header(format, plaintext.as_slice()).ok_or(ApiError::Forbidden)?;
+                    format_header(format, inject_value.as_slice()).ok_or(ApiError::Forbidden)?;
                 let body = serde_json::json!({ "header_name": name, "value": value });
                 Ok(crate::upstream::Inbound {
                     status: 200,
@@ -1833,7 +2049,7 @@ impl Gateway {
                 })
             }
             (Delivery::Env, DeliveryTarget::Env { name: env_name }) => {
-                let value = std::str::from_utf8(plaintext.as_slice())
+                let value = std::str::from_utf8(inject_value.as_slice())
                     .map_err(|_| ApiError::DecryptFailed)?;
                 let body = serde_json::json!({ "env_name": env_name, "value": value });
                 Ok(crate::upstream::Inbound {
@@ -1887,8 +2103,12 @@ impl Gateway {
         request: &InjectRequest,
         host: Option<&str>,
         target: &DeliveryTarget,
+        secret_format: &str,
     ) -> Result<InjectResponse, ApiError> {
-        let key = self.store.workspace_key(workspace_id).await?;
+        let workspace_key_id = match version.workspace_key_id {
+            Some(id) => id,
+            None => self.store.workspace_key(workspace_id).await?.id,
+        };
         let encapsulation = version
             .e2e_encapsulation
             .as_deref()
@@ -1902,7 +2122,8 @@ impl Gateway {
             agent_id: Some(agent_id),
             secret,
             version,
-            workspace_key_id: key.id,
+            workspace_key_id,
+            secret_format,
             request,
             host,
             target,
@@ -1931,15 +2152,17 @@ impl Gateway {
             "grant": crate::b64::b64std_encode(&grant),
             "grant_signature": crate::b64::b64std_encode(&grant_signature),
             "grant_pq_alg": SigSuiteId::Ed25519MlDsa65.as_str(),
+            "grant_pq_kid": self.signer.grant_pq_kid,
             "grant_pq_signature": crate::b64::b64std_encode(&grant_pq_signature),
             "grant_kid": self.signer.kid,
             "wrap_mode": "e2e",
+            "secret_format": secret_format,
             "dek_wrap_alg": version.sealed.dek_wrap_alg,
             "kem_suite": kem_suite_name,
             "workspace_id": workspace_id,
             "secret_id": version.secret_id,
             "version_id": version.id,
-            "workspace_key_id": key.id,
+            "workspace_key_id": workspace_key_id,
             "payload_nonce": crate::b64::b64std_encode(&version.sealed.payload_nonce),
             "payload_ciphertext": crate::b64::b64std_encode(&version.sealed.payload_ciphertext),
             "dek_wrap_nonce": crate::b64::b64std_encode(&version.sealed.dek_wrap_nonce),
@@ -1996,17 +2219,30 @@ impl Gateway {
         let wrapped_rows = self
             .rewrap_outstanding_keks(&workspace, old.id, new_id, new_version)
             .await?;
-        if wrapped_rows > 0 && !self.store.versions_for_kek(old.id).await?.is_empty() {
+        if wrapped_rows > 0
+            && !self
+                .store
+                .versions_for_kek(workspace.id, old.id)
+                .await?
+                .is_empty()
+        {
             self.store
-                .finish_rewrap_job(job_id, "failed", wrapped_rows)
+                .finish_rewrap_job(workspace.id, job_id, "failed", wrapped_rows)
                 .await?;
             return Err(ApiError::DecryptFailed);
         }
-        if self.store.versions_for_kek(old.id).await?.is_empty() {
-            self.store.set_kek_status(old.id, "retired").await?;
+        if self
+            .store
+            .versions_for_kek(workspace.id, old.id)
+            .await?
+            .is_empty()
+        {
+            self.store
+                .set_kek_status(workspace.id, old.id, "retired")
+                .await?;
         }
         self.store
-            .finish_rewrap_job(job_id, "done", wrapped_rows)
+            .finish_rewrap_job(workspace.id, job_id, "done", wrapped_rows)
             .await?;
         self.store
             .append_audit(self.audit(
@@ -2337,8 +2573,16 @@ impl Gateway {
                 continue;
             }
             total += self.rewrap_between(&workspace, kek.id, active.id).await?;
-            if self.store.versions_for_kek(kek.id).await?.is_empty() && kek.status != "retired" {
-                self.store.set_kek_status(kek.id, "retired").await?;
+            if self
+                .store
+                .versions_for_kek(workspace.id, kek.id)
+                .await?
+                .is_empty()
+                && kek.status != "retired"
+            {
+                self.store
+                    .set_kek_status(workspace.id, kek.id, "retired")
+                    .await?;
             }
         }
         Ok(total)
@@ -2351,7 +2595,7 @@ impl Gateway {
         to_id: Uuid,
         to_version: u32,
     ) -> Result<u64, ApiError> {
-        let to = self.store.kek(to_id).await?;
+        let to = self.store.kek(workspace.id, to_id).await?;
         if to.version != to_version {
             return Err(ApiError::DecryptFailed);
         }
@@ -2364,12 +2608,15 @@ impl Gateway {
         from_id: Uuid,
         to_id: Uuid,
     ) -> Result<u64, ApiError> {
-        let from = self.store.kek(from_id).await?;
-        let to = self.store.kek(to_id).await?;
+        let from = self.store.kek(workspace.id, from_id).await?;
+        let to = self.store.kek(workspace.id, to_id).await?;
         let old_key = self.unwrap_kek(workspace, &from)?;
         let new_key = self.unwrap_kek(workspace, &to)?;
         let mut count = 0u64;
-        for version in self.store.versions_for_kek(from_id).await? {
+        for version in self.store.versions_for_kek(workspace.id, from_id).await? {
+            if version.wrap_mode == WrapMode::E2e {
+                continue;
+            }
             if version.wrap_mode != WrapMode::Gateway || version.e2e_encapsulation.is_some() {
                 return Err(ApiError::DecryptFailed);
             }
@@ -2399,12 +2646,15 @@ impl Gateway {
             }
             if self
                 .store
-                .update_wrap(version.id, from_id, sealed, to_id)
+                .update_wrap(workspace.id, version.id, from_id, sealed, to_id)
                 .await?
             {
                 count += 1;
             }
-            let updated = self.store.latest_version(version.secret_id).await?;
+            let updated = self
+                .store
+                .latest_version(workspace.id, version.secret_id)
+                .await?;
             if updated.id == version.id && updated.sealed.payload_ciphertext != payload {
                 return Err(ApiError::DecryptFailed);
             }
@@ -2488,8 +2738,13 @@ impl Gateway {
             return Ok(None);
         };
         let message = checkpoint_message(workspace_id, tip.seq, &tip.tip_hash);
-        let signed = self.signer.verify_message(&message, &tip.signature);
-        if signed && tip.seq > 0 {
+        let classical_ok = self.signer.verify_message(&message, &tip.signature);
+        let pq_ok = tip.pq_alg.as_deref() == Some(SigSuiteId::Ed25519SlhDsaShake128f.as_str())
+            && tip
+                .pq_signature
+                .as_deref()
+                .is_some_and(|pq_sig| self.signer.verify_checkpoint_pq(&message, pq_sig));
+        if classical_ok && pq_ok && tip.seq > 0 {
             return Ok(Some(tip));
         }
         self.record_anchor_mismatch(workspace_id, tip.seq).await;
@@ -2615,9 +2870,17 @@ impl Gateway {
         let message = checkpoint_message(workspace_id, seq, &tip_hash);
         let signature = self.signer.sign_message(&message);
         let pq_signature = self.signer.sign_checkpoint_pq(&message)?;
+        let pq_alg = SigSuiteId::Ed25519SlhDsaShake128f.as_str();
         match self
             .anchor
-            .put(workspace_id, seq, &tip_hash, &signature)
+            .put(
+                workspace_id,
+                seq,
+                &tip_hash,
+                &signature,
+                Some(pq_alg),
+                Some(&pq_signature),
+            )
             .await
         {
             Ok(()) => {
@@ -2758,14 +3021,32 @@ impl Gateway {
     pub async fn resume_rewrap_jobs(&self) -> Result<u64, ApiError> {
         let mut total = 0u64;
         for job in self.store.pending_rewrap_jobs().await? {
-            let workspace = self.store.workspace(job.workspace_id).await?;
-            let wrapped = self
+            let workspace = match self.store.workspace(job.workspace_id).await {
+                Ok(ws) => ws,
+                Err(err) => {
+                    tracing::warn!(job_id = %job.id, workspace_id = %job.workspace_id, error = %err, "skipping pending rewrap job");
+                    continue;
+                }
+            };
+            match self
                 .rewrap_between(&workspace, job.from_kek_id, job.to_kek_id)
-                .await?;
-            self.store
-                .finish_rewrap_job(job.id, "done", wrapped)
-                .await?;
-            total += wrapped;
+                .await
+            {
+                Ok(wrapped) => {
+                    if let Err(err) = self
+                        .store
+                        .finish_rewrap_job(job.workspace_id, job.id, "done", wrapped)
+                        .await
+                    {
+                        tracing::warn!(job_id = %job.id, error = %err, "failed to mark rewrap job done");
+                        continue;
+                    }
+                    total += wrapped;
+                }
+                Err(err) => {
+                    tracing::warn!(job_id = %job.id, workspace_id = %job.workspace_id, error = %err, "rewrap job failed; continuing with remaining jobs");
+                }
+            }
         }
         Ok(total)
     }
@@ -2853,6 +3134,7 @@ struct GrantInput<'a> {
     secret: &'a SecretRow,
     version: &'a VersionRow,
     workspace_key_id: Uuid,
+    secret_format: &'a str,
     request: &'a InjectRequest,
     host: Option<&'a str>,
     target: &'a DeliveryTarget,
@@ -2916,6 +3198,7 @@ fn build_grant(input: &GrantInput<'_>) -> Result<Vec<u8>, ApiError> {
         "dek_wrap_alg".into(),
         Value::from(input.version.sealed.dek_wrap_alg.as_str()),
     );
+    grant.insert("secret_format".into(), Value::from(input.secret_format));
     match (input.request.delivery, input.target) {
         (Delivery::Proxy, DeliveryTarget::Header { name, format }) => {
             let host = input.host.ok_or(ApiError::Forbidden)?;
@@ -3034,6 +3317,51 @@ fn resolve_e2e_dek_wrap_alg(
             }
             Ok(alg.to_owned())
         }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct WireGatewayOAuthBundle {
+    access_token: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+}
+
+impl Drop for WireGatewayOAuthBundle {
+    fn drop(&mut self) {
+        if let Some(s) = &mut self.access_token {
+            s.zeroize();
+        }
+        if let Some(s) = &mut self.refresh_token {
+            s.zeroize();
+        }
+    }
+}
+
+type ExtractedMaterial = (ZeroizingBuf<Vec<u8>>, Option<ZeroizingBuf<Vec<u8>>>);
+
+fn extract_inject_material(
+    secret_format: &str,
+    plaintext: &[u8],
+) -> Result<ExtractedMaterial, ApiError> {
+    match secret_format {
+        SECRET_FORMAT_RAW => Ok((ZeroizingBuf::new(plaintext.to_vec()), None)),
+        SECRET_FORMAT_OAUTH_BUNDLE_V1 => {
+            let mut bundle: WireGatewayOAuthBundle =
+                serde_json::from_slice(plaintext).map_err(|_| ApiError::DecryptFailed)?;
+            let access = bundle
+                .access_token
+                .take()
+                .filter(|s| !s.is_empty())
+                .ok_or(ApiError::DecryptFailed)?;
+            let refresh = bundle
+                .refresh_token
+                .take()
+                .filter(|s| !s.is_empty())
+                .map(|s| ZeroizingBuf::new(s.into_bytes()));
+            Ok((ZeroizingBuf::new(access.into_bytes()), refresh))
+        }
+        _ => Err(ApiError::DecryptFailed),
     }
 }
 

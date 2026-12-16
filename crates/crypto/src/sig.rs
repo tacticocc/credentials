@@ -107,22 +107,27 @@ impl SigKeyPair {
         }
         let public_key = match suite {
             SigSuiteId::Ed25519 => {
-                let seed: [u8; 32] = secret_key.try_into().map_err(|_| CryptoError::KeyLength)?;
+                let seed = Zeroizing::new(
+                    <[u8; 32]>::try_from(secret_key).map_err(|_| CryptoError::KeyLength)?,
+                );
                 EdSigningKey::from_bytes(&seed)
                     .verifying_key()
                     .to_bytes()
                     .to_vec()
             }
             SigSuiteId::Ed25519MlDsa65 => {
-                let ed_seed: [u8; 32] = secret_key[..ED25519_SK_LEN]
-                    .try_into()
-                    .map_err(|_| CryptoError::KeyLength)?;
-                let ml_seed = ml_dsa::Seed::try_from(&secret_key[ED25519_SK_LEN..])
-                    .map_err(|_| CryptoError::KeyLength)?;
+                let ed_seed = Zeroizing::new(
+                    <[u8; 32]>::try_from(&secret_key[..ED25519_SK_LEN])
+                        .map_err(|_| CryptoError::KeyLength)?,
+                );
+                let ml_seed = Zeroizing::new(
+                    <[u8; 32]>::try_from(&secret_key[ED25519_SK_LEN..])
+                        .map_err(|_| CryptoError::KeyLength)?,
+                );
                 let ed_pk = EdSigningKey::from_bytes(&ed_seed)
                     .verifying_key()
                     .to_bytes();
-                let ml_pk = MlSigningKey::<MlDsa65>::from_seed(&ml_seed)
+                let ml_pk = MlSigningKey::<MlDsa65>::from_seed(&ml_dsa::Seed::from(*ml_seed))
                     .verifying_key()
                     .encode();
                 let mut pk = Vec::with_capacity(ED25519_PK_LEN + MLDSA65_PK_LEN);
@@ -131,9 +136,10 @@ impl SigKeyPair {
                 pk
             }
             SigSuiteId::Ed25519SlhDsaShake128f => {
-                let ed_seed: [u8; 32] = secret_key[..ED25519_SK_LEN]
-                    .try_into()
-                    .map_err(|_| CryptoError::KeyLength)?;
+                let ed_seed = Zeroizing::new(
+                    <[u8; 32]>::try_from(&secret_key[..ED25519_SK_LEN])
+                        .map_err(|_| CryptoError::KeyLength)?,
+                );
                 let slh_sk = SlhSigningKey::<Shake128f>::try_from(&secret_key[ED25519_SK_LEN..])
                     .map_err(|_| CryptoError::KeyLength)?;
                 let ed_pk = EdSigningKey::from_bytes(&ed_seed)
@@ -256,7 +262,8 @@ impl SigSuite for Ed25519Suite {
         SigKeyPair::from_secret_key(self.id(), seed.as_slice())
     }
     fn sign(&self, secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let seed: [u8; 32] = secret_key.try_into().map_err(|_| CryptoError::KeyLength)?;
+        let seed =
+            Zeroizing::new(<[u8; 32]>::try_from(secret_key).map_err(|_| CryptoError::KeyLength)?);
         Ok(EdSigningKey::from_bytes(&seed)
             .sign(message)
             .to_bytes()
@@ -304,15 +311,18 @@ impl SigSuite for Ed25519MlDsa65Suite {
             return Err(CryptoError::KeyLength);
         }
         let domain_msg = hybrid_domain_message(self.id(), message);
-        let ed_seed: [u8; 32] = secret_key[..ED25519_SK_LEN]
-            .try_into()
-            .map_err(|_| CryptoError::KeyLength)?;
-        let ml_seed = ml_dsa::Seed::try_from(&secret_key[ED25519_SK_LEN..])
-            .map_err(|_| CryptoError::KeyLength)?;
+        let ed_seed = Zeroizing::new(
+            <[u8; 32]>::try_from(&secret_key[..ED25519_SK_LEN])
+                .map_err(|_| CryptoError::KeyLength)?,
+        );
+        let ml_seed = Zeroizing::new(
+            <[u8; 32]>::try_from(&secret_key[ED25519_SK_LEN..])
+                .map_err(|_| CryptoError::KeyLength)?,
+        );
         let ed_sig = EdSigningKey::from_bytes(&ed_seed)
             .sign(&domain_msg)
             .to_bytes();
-        let ml_sig = MlSigningKey::<MlDsa65>::from_seed(&ml_seed)
+        let ml_sig = MlSigningKey::<MlDsa65>::from_seed(&ml_dsa::Seed::from(*ml_seed))
             .sign(&domain_msg)
             .encode();
         let mut out = Vec::with_capacity(self.signature_len());
@@ -371,7 +381,7 @@ impl SigSuite for Ed25519SlhDsa128fSuite {
     }
     fn generate_keypair(&self) -> Result<SigKeyPair, CryptoError> {
         let ed_seed = Zeroizing::new(random_array::<32>()?);
-        let mut rng = rand::rng();
+        let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);
         let slh_sk = SlhSigningKey::<Shake128f>::new(&mut rng);
         let slh_bytes = Zeroizing::new(slh_sk.to_bytes().as_slice().to_vec());
         let mut sk = Zeroizing::new(Vec::with_capacity(self.secret_key_len()));
@@ -384,9 +394,11 @@ impl SigSuite for Ed25519SlhDsa128fSuite {
             return Err(CryptoError::KeyLength);
         }
         let domain_msg = hybrid_domain_message(self.id(), message);
-        let ed_seed: [u8; 32] = secret_key[..ED25519_SK_LEN]
-            .try_into()
-            .map_err(|_| CryptoError::KeyLength)?;
+        let ed_seed: Zeroizing<[u8; 32]> = Zeroizing::new(
+            secret_key[..ED25519_SK_LEN]
+                .try_into()
+                .map_err(|_| CryptoError::KeyLength)?,
+        );
         let slh_sk = SlhSigningKey::<Shake128f>::try_from(&secret_key[ED25519_SK_LEN..])
             .map_err(|_| CryptoError::KeyLength)?;
         let ed_sig = EdSigningKey::from_bytes(&ed_seed)

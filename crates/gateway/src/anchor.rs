@@ -36,6 +36,8 @@ pub struct AnchoredTip {
     pub seq: u64,
     pub tip_hash: [u8; 32],
     pub signature: Vec<u8>,
+    pub pq_alg: Option<String>,
+    pub pq_signature: Option<Vec<u8>>,
 }
 
 #[async_trait]
@@ -46,6 +48,8 @@ pub trait AuditAnchor: Send + Sync {
         seq: u64,
         tip_hash: &[u8; 32],
         signature: &[u8],
+        pq_alg: Option<&str>,
+        pq_signature: Option<&[u8]>,
     ) -> Result<(), ApiError>;
     async fn latest(&self, workspace_id: Uuid) -> Result<Option<AnchoredTip>, ApiError>;
 }
@@ -83,6 +87,8 @@ impl AuditAnchor for MemoryAnchor {
         seq: u64,
         tip_hash: &[u8; 32],
         signature: &[u8],
+        pq_alg: Option<&str>,
+        pq_signature: Option<&[u8]>,
     ) -> Result<(), ApiError> {
         if self.fail.load(Ordering::Relaxed) {
             return Err(ApiError::AuditAnchorUnavailable);
@@ -93,6 +99,8 @@ impl AuditAnchor for MemoryAnchor {
                 seq,
                 tip_hash: *tip_hash,
                 signature: signature.to_vec(),
+                pq_alg: pq_alg.map(str::to_owned),
+                pq_signature: pq_signature.map(|s| s.to_vec()),
             },
         ));
         Ok(())
@@ -155,12 +163,16 @@ impl AuditAnchor for FileAnchor {
         seq: u64,
         tip_hash: &[u8; 32],
         signature: &[u8],
+        pq_alg: Option<&str>,
+        pq_signature: Option<&[u8]>,
     ) -> Result<(), ApiError> {
         let line = serde_json::to_vec(&FileTip {
             workspace_id,
             seq,
             tip_hash_hex: hex_encode(tip_hash),
             signature_hex: hex_encode(signature),
+            pq_alg: pq_alg.map(str::to_owned),
+            pq_signature_hex: pq_signature.map(hex_encode),
         })
         .map_err(|_| ApiError::StoreUnavailable)?;
         let mut bytes = line;
@@ -181,11 +193,18 @@ impl AuditAnchor for FileAnchor {
             if tip.workspace_id != workspace_id {
                 continue;
             }
+            let pq_signature = tip
+                .pq_signature_hex
+                .as_deref()
+                .map(|hex| hex_decode(hex).map_err(|_| ApiError::StoreUnavailable))
+                .transpose()?;
             found = Some(AnchoredTip {
                 seq: tip.seq,
                 tip_hash: hex32(&tip.tip_hash_hex)?,
                 signature: hex_decode(&tip.signature_hex)
                     .map_err(|_| ApiError::StoreUnavailable)?,
+                pq_alg: tip.pq_alg,
+                pq_signature,
             });
         }
         Ok(found)
@@ -200,8 +219,12 @@ impl AuditAnchor for DevFileAnchor {
         seq: u64,
         tip_hash: &[u8; 32],
         signature: &[u8],
+        pq_alg: Option<&str>,
+        pq_signature: Option<&[u8]>,
     ) -> Result<(), ApiError> {
-        self.inner.put(workspace_id, seq, tip_hash, signature).await
+        self.inner
+            .put(workspace_id, seq, tip_hash, signature, pq_alg, pq_signature)
+            .await
     }
 
     async fn latest(&self, workspace_id: Uuid) -> Result<Option<AnchoredTip>, ApiError> {
@@ -215,6 +238,10 @@ struct FileTip {
     seq: u64,
     tip_hash_hex: String,
     signature_hex: String,
+    #[serde(default)]
+    pq_alg: Option<String>,
+    #[serde(default)]
+    pq_signature_hex: Option<String>,
 }
 
 /// Create the anchor file if it is missing. An existing file is never

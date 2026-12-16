@@ -212,10 +212,10 @@ impl KemSuite for XWing768Suite {
         decapsulation_key: &[u8],
         encapsulation: &[u8],
     ) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
-        let seed: [u8; 32] = decapsulation_key
-            .try_into()
-            .map_err(|_| CryptoError::KeyLength)?;
-        let sk = x_wing::DecapsulationKey::from(seed);
+        let seed = Zeroizing::new(
+            <[u8; 32]>::try_from(decapsulation_key).map_err(|_| CryptoError::KeyLength)?,
+        );
+        let sk = x_wing::DecapsulationKey::from(*seed);
         let shared = sk
             .decapsulate_slice(encapsulation)
             .map_err(|_| CryptoError::Hybrid)?;
@@ -299,13 +299,16 @@ impl KemSuite for X25519MlKem1024Suite {
         if encapsulation.len() != MLKEM1024_HYBRID_CT_LEN {
             return Err(CryptoError::Hybrid);
         }
-        let x_seed: [u8; 32] = decapsulation_key[..X25519_KEY_LEN]
-            .try_into()
-            .map_err(|_| CryptoError::KeyLength)?;
-        let ml_seed_arr = ml_kem::array::Array::try_from(&decapsulation_key[X25519_KEY_LEN..])
-            .map_err(|_| CryptoError::KeyLength)?;
+        let x_seed = Zeroizing::new(
+            <[u8; 32]>::try_from(&decapsulation_key[..X25519_KEY_LEN])
+                .map_err(|_| CryptoError::KeyLength)?,
+        );
+        let ml_seed = Zeroizing::new(
+            <[u8; 64]>::try_from(&decapsulation_key[X25519_KEY_LEN..])
+                .map_err(|_| CryptoError::KeyLength)?,
+        );
 
-        let sk_x = X25519StaticSecret::from(x_seed);
+        let sk_x = X25519StaticSecret::from(*x_seed);
         let pk_x_bytes = X25519PublicKey::from(&sk_x).to_bytes();
         let ct_x: [u8; 32] = encapsulation[..X25519_KEY_LEN]
             .try_into()
@@ -313,7 +316,8 @@ impl KemSuite for X25519MlKem1024Suite {
         let ss_x = Zeroizing::new(sk_x.diffie_hellman(&X25519PublicKey::from(ct_x)).to_bytes());
         ensure_nonzero(&ss_x)?;
 
-        let dk_ml = ml_kem::DecapsulationKey::<MlKem1024>::from_seed(ml_seed_arr);
+        let dk_ml =
+            ml_kem::DecapsulationKey::<MlKem1024>::from_seed(ml_kem::array::Array::from(*ml_seed));
         let pk_ml_bytes = dk_ml.encapsulation_key().to_bytes();
         let ct_ml_arr = ml_kem::array::Array::try_from(&encapsulation[X25519_KEY_LEN..])
             .map_err(|_| CryptoError::Hybrid)?;
@@ -386,7 +390,7 @@ impl KemSuite for X25519MlKem768Hqc192Suite {
 
         let ek_hqc =
             hqc192::EncapsulationKey::try_from(pk_hqc_bytes).map_err(|_| CryptoError::Hybrid)?;
-        let mut rng = rand::rng();
+        let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);
         let (ct_hqc, ss_hqc) = ek_hqc.encapsulate(&mut rng);
         let ss_hqc_bytes = arr32_from_slice(ss_hqc.as_ref())?;
 
@@ -419,18 +423,22 @@ impl KemSuite for X25519MlKem768Hqc192Suite {
         if encapsulation.len() != HEDGED_CT_LEN {
             return Err(CryptoError::Hybrid);
         }
-        let x_seed: [u8; 32] = decapsulation_key[..X25519_KEY_LEN]
-            .try_into()
-            .map_err(|_| CryptoError::KeyLength)?;
-        let ml_seed_arr = ml_kem::array::Array::try_from(
-            &decapsulation_key[X25519_KEY_LEN..X25519_KEY_LEN + MLKEM_SEED_LEN],
-        )
-        .map_err(|_| CryptoError::KeyLength)?;
-        let hqc_seed: [u8; 32] = decapsulation_key[X25519_KEY_LEN + MLKEM_SEED_LEN..]
-            .try_into()
-            .map_err(|_| CryptoError::KeyLength)?;
+        let x_seed = Zeroizing::new(
+            <[u8; 32]>::try_from(&decapsulation_key[..X25519_KEY_LEN])
+                .map_err(|_| CryptoError::KeyLength)?,
+        );
+        let ml_seed = Zeroizing::new(
+            <[u8; 64]>::try_from(
+                &decapsulation_key[X25519_KEY_LEN..X25519_KEY_LEN + MLKEM_SEED_LEN],
+            )
+            .map_err(|_| CryptoError::KeyLength)?,
+        );
+        let hqc_seed = Zeroizing::new(
+            <[u8; 32]>::try_from(&decapsulation_key[X25519_KEY_LEN + MLKEM_SEED_LEN..])
+                .map_err(|_| CryptoError::KeyLength)?,
+        );
 
-        let sk_x = X25519StaticSecret::from(x_seed);
+        let sk_x = X25519StaticSecret::from(*x_seed);
         let pk_x_bytes = X25519PublicKey::from(&sk_x).to_bytes();
         let ct_x: [u8; 32] = encapsulation[..X25519_KEY_LEN]
             .try_into()
@@ -438,7 +446,8 @@ impl KemSuite for X25519MlKem768Hqc192Suite {
         let ss_x = Zeroizing::new(sk_x.diffie_hellman(&X25519PublicKey::from(ct_x)).to_bytes());
         ensure_nonzero(&ss_x)?;
 
-        let dk_ml = ml_kem::DecapsulationKey::<MlKem768>::from_seed(ml_seed_arr);
+        let dk_ml =
+            ml_kem::DecapsulationKey::<MlKem768>::from_seed(ml_kem::array::Array::from(*ml_seed));
         let pk_ml_bytes = dk_ml.encapsulation_key().to_bytes();
         let ct_ml_arr = ml_kem::array::Array::try_from(
             &encapsulation[X25519_KEY_LEN..X25519_KEY_LEN + MLKEM768_CT_LEN],
@@ -474,9 +483,8 @@ fn keygen_x25519_mlkem1024(
 ) -> Result<KemKeyPair, CryptoError> {
     let sk_x = X25519StaticSecret::from(*x_seed);
     let pk_x = X25519PublicKey::from(&sk_x);
-    let ml_seed_arr =
-        ml_kem::array::Array::try_from(ml_seed.as_slice()).map_err(|_| CryptoError::KeyLength)?;
-    let dk_ml = ml_kem::DecapsulationKey::<MlKem1024>::from_seed(ml_seed_arr);
+    let dk_ml =
+        ml_kem::DecapsulationKey::<MlKem1024>::from_seed(ml_kem::array::Array::from(*ml_seed));
     let pk_ml = dk_ml.encapsulation_key().to_bytes();
 
     let mut ek = Vec::with_capacity(MLKEM1024_HYBRID_EK_LEN);
@@ -500,9 +508,8 @@ fn keygen_x25519_mlkem768_hqc192(
 ) -> Result<KemKeyPair, CryptoError> {
     let sk_x = X25519StaticSecret::from(*x_seed);
     let pk_x = X25519PublicKey::from(&sk_x);
-    let ml_seed_arr =
-        ml_kem::array::Array::try_from(ml_seed.as_slice()).map_err(|_| CryptoError::KeyLength)?;
-    let dk_ml = ml_kem::DecapsulationKey::<MlKem768>::from_seed(ml_seed_arr);
+    let dk_ml =
+        ml_kem::DecapsulationKey::<MlKem768>::from_seed(ml_kem::array::Array::from(*ml_seed));
     let pk_ml = dk_ml.encapsulation_key().to_bytes();
     let (ek_hqc, _dk_hqc) = Hqc192::generate_key_deterministic(hqc_seed);
 

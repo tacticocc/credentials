@@ -60,6 +60,7 @@ pub struct CodeChallenge {
 /// Allowed difference between our clock and the IdP's for `exp`.
 const CLOCK_SKEW_SECS: u64 = 60;
 const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const MAX_OIDC_RESPONSE_BYTES: usize = 1024 * 1024;
 
 pub fn code_challenge() -> Result<CodeChallenge, OidcError> {
     let verifier = random_token::<32>()?;
@@ -183,20 +184,32 @@ fn http_client() -> Result<reqwest::Client, OidcError> {
     reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .map_err(|_| OidcError::Http)
 }
 
 async fn read_json(request: reqwest::RequestBuilder) -> Result<Value, OidcError> {
-    request
+    let mut response = request
         .send()
         .await
         .map_err(|_| OidcError::Http)?
         .error_for_status()
-        .map_err(|_| OidcError::Http)?
-        .json()
-        .await
-        .map_err(|_| OidcError::Response)
+        .map_err(|_| OidcError::Http)?;
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_OIDC_RESPONSE_BYTES as u64)
+    {
+        return Err(OidcError::Response);
+    }
+    let mut body = Zeroizing::new(Vec::new());
+    while let Some(chunk) = response.chunk().await.map_err(|_| OidcError::Http)? {
+        if body.len().saturating_add(chunk.len()) > MAX_OIDC_RESPONSE_BYTES {
+            return Err(OidcError::Response);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| OidcError::Response)
 }
 
 /// Require https, or http to a loopback host.
@@ -283,15 +296,8 @@ async fn finish(
         client_secret,
     )
     .await?;
-    let id_subject = match &tokens.id_token {
-        Some(token) => Some(check_id_token(
-            token,
-            client,
-            &nonce_from(verifier),
-            now_unix,
-        )?),
-        None => None,
-    };
+    let id_token = tokens.id_token.as_ref().ok_or(OidcError::IdToken)?;
+    let id_subject = check_id_token(id_token, client, &nonce_from(verifier), now_unix)?;
     let userinfo = read_json(
         http.get(&endpoints.userinfo)
             .bearer_auth(tokens.access_token.as_str()),
@@ -299,10 +305,8 @@ async fn finish(
     .await?;
     drop(tokens);
     // OIDC Core 5.3.2: userinfo `sub` must match the ID token `sub`.
-    if let Some(id_subject) = id_subject {
-        if userinfo.get("sub").and_then(Value::as_str) != Some(id_subject.as_str()) {
-            return Err(OidcError::IdToken);
-        }
+    if userinfo.get("sub").and_then(Value::as_str) != Some(id_subject.as_str()) {
+        return Err(OidcError::IdToken);
     }
     subject_from(&userinfo)
 }

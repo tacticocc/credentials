@@ -80,6 +80,7 @@ macro_rules! byos_seat_from {
             plan: $row.try_get("plan").map_err(map_db)?,
             account_hint: $row.try_get("account_hint").map_err(map_db)?,
             secret_name: $row.try_get("secret_name").map_err(map_db)?,
+            secret_format: $row.try_get("secret_format").map_err(map_db)?,
             priority: u32::try_from(priority).map_err(|_| ApiError::StoreUnavailable)?,
             enabled: $row.try_get("enabled").map_err(map_db)?,
             cooldown_until: cooldown_until.map(u64_from).transpose()?,
@@ -131,6 +132,7 @@ macro_rules! secret_from {
             workspace_id: $row.try_get("workspace_id").map_err(map_db)?,
             name: $row.try_get("name").map_err(map_db)?,
             status: $row.try_get("status").map_err(map_db)?,
+            secret_format: $row.try_get("secret_format").map_err(map_db)?,
             policy: DeliveryPolicy {
                 header_name: $row.try_get("header_name").map_err(map_db)?,
                 header_format: $row.try_get("header_format").map_err(map_db)?,
@@ -171,6 +173,7 @@ macro_rules! version_from {
             kek_id: $row.try_get("kek_id").map_err(map_db)?,
             wrap_mode: WrapMode::parse(&mode)?,
             e2e_encapsulation: $row.try_get("e2e_encapsulation").map_err(map_db)?,
+            workspace_key_id: $row.try_get("workspace_key_id").map_err(map_db)?,
         })
     }};
 }
@@ -323,6 +326,32 @@ impl SqlStore {
                 .map_err(map_migrate)?;
             SqlPool::Postgres(pool)
         } else if url.starts_with("sqlite:") {
+            #[cfg(unix)]
+            {
+                if let Some(path) = sqlite_file_path(url) {
+                    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                    let path = std::path::Path::new(path);
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)
+                                .map_err(|_| ApiError::StoreUnavailable)?;
+                        }
+                    }
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(path)
+                    {
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                                .map_err(|_| ApiError::StoreUnavailable)?;
+                        }
+                        Err(_) => return Err(ApiError::StoreUnavailable),
+                    }
+                }
+            }
             let options = SqliteConnectOptions::from_str(url)
                 .map_err(|_| ApiError::StoreUnavailable)?
                 .create_if_missing(true)
@@ -395,6 +424,38 @@ impl SqlStore {
             SqlPool::Postgres(pool) => Ok(SqlTx::Postgres(pool.begin().await.map_err(map_db)?)),
         }
     }
+
+    async fn begin_for_workspace(&self, workspace_id: Uuid) -> Result<SqlTx<'_>, ApiError> {
+        let mut tx = self.begin().await?;
+        if let SqlTx::Postgres(pg) = &mut tx {
+            sqlx::query("SELECT set_config('app.workspace_id', $1, true)")
+                .bind(workspace_id.to_string())
+                .execute(&mut **pg)
+                .await
+                .map_err(map_db)?;
+        }
+        Ok(tx)
+    }
+}
+
+async fn lock_secret_for_update_tx(
+    tx: &mut SqlTx<'_>,
+    workspace_id: Uuid,
+    secret_id: Uuid,
+) -> Result<(), ApiError> {
+    if let SqlTx::Postgres(pg) = tx {
+        let row =
+            sqlx::query("SELECT id FROM secrets WHERE id = $1 AND workspace_id = $2 FOR UPDATE")
+                .bind(secret_id)
+                .bind(workspace_id)
+                .fetch_optional(&mut **pg)
+                .await
+                .map_err(map_db)?;
+        if row.is_none() {
+            return Err(ApiError::NotFound);
+        }
+    }
+    Ok(())
 }
 
 async fn commit(tx: SqlTx<'_>) -> Result<(), ApiError> {
@@ -623,14 +684,16 @@ impl Store for SqlStore {
         )
     }
 
-    async fn kek(&self, id: Uuid) -> Result<KekRow, ApiError> {
-        on_pool!(
-            self,
-            "SELECT id, workspace_id, version, status, wrapped_kek, kms_key_ref FROM kek_versions WHERE id = ?",
+    async fn kek(&self, workspace_id: Uuid, id: Uuid) -> Result<KekRow, ApiError> {
+        let mut tx = self.begin_for_workspace(workspace_id).await?;
+        let res = on_tx!(
+            &mut tx,
+            "SELECT id, workspace_id, version, status, wrapped_kek, kms_key_ref FROM kek_versions WHERE id = ? AND workspace_id = ?",
             |db, q| {
                 let row = sqlx::query(q)
                     .bind(id)
-                    .fetch_optional(db)
+                    .bind(workspace_id)
+                    .fetch_optional(&mut **db)
                     .await
                     .map_err(map_db)?;
                 match row {
@@ -638,38 +701,51 @@ impl Store for SqlStore {
                     None => Err(ApiError::KmsUnavailable),
                 }
             }
-        )
+        )?;
+        commit(tx).await?;
+        Ok(res)
     }
 
     async fn list_keks(&self, workspace_id: Uuid) -> Result<Vec<KekRow>, ApiError> {
-        on_pool!(
-            self,
+        let mut tx = self.begin_for_workspace(workspace_id).await?;
+        let res = on_tx!(
+            &mut tx,
             "SELECT id, workspace_id, version, status, wrapped_kek, kms_key_ref FROM kek_versions WHERE workspace_id = ? ORDER BY version",
             |db, q| {
                 let rows = sqlx::query(q)
                     .bind(workspace_id)
-                    .fetch_all(db)
+                    .fetch_all(&mut **db)
                     .await
                     .map_err(map_db)?;
-                rows.iter().map(|row| kek_from!(row)).collect()
+                rows.iter().map(|row| kek_from!(row)).collect::<Result<Vec<_>, _>>()
             }
-        )
+        )?;
+        commit(tx).await?;
+        Ok(res)
     }
 
-    async fn set_kek_status(&self, id: Uuid, status: &str) -> Result<(), ApiError> {
-        let changed = on_pool!(
-            self,
-            "UPDATE kek_versions SET status = ? WHERE id = ?",
+    async fn set_kek_status(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        status: &str,
+    ) -> Result<(), ApiError> {
+        let mut tx = self.begin_for_workspace(workspace_id).await?;
+        let changed = on_tx!(
+            &mut tx,
+            "UPDATE kek_versions SET status = ? WHERE id = ? AND workspace_id = ?",
             |db, q| {
                 sqlx::query(q)
                     .bind(status)
                     .bind(id)
-                    .execute(db)
+                    .bind(workspace_id)
+                    .execute(&mut **db)
                     .await
                     .map_err(map_db)?
                     .rows_affected()
             }
         );
+        commit(tx).await?;
         if changed == 0 {
             Err(ApiError::NotFound)
         } else {
@@ -712,14 +788,16 @@ impl Store for SqlStore {
         Ok(())
     }
 
-    async fn agent(&self, id: Uuid) -> Result<AgentRow, ApiError> {
-        on_pool!(
-            self,
-            "SELECT id, workspace_id, display_name, status FROM agents WHERE id = ?",
+    async fn agent(&self, workspace_id: Uuid, id: Uuid) -> Result<AgentRow, ApiError> {
+        let mut tx = self.begin_for_workspace(workspace_id).await?;
+        let res = on_tx!(
+            &mut tx,
+            "SELECT id, workspace_id, display_name, status FROM agents WHERE id = ? AND workspace_id = ?",
             |db, q| {
                 let row = sqlx::query(q)
                     .bind(id)
-                    .fetch_optional(db)
+                    .bind(workspace_id)
+                    .fetch_optional(&mut **db)
                     .await
                     .map_err(map_db)?;
                 let Some(row) = row else {
@@ -732,13 +810,16 @@ impl Store for SqlStore {
                     status: row.try_get("status").map_err(map_db)?,
                 })
             }
-        )
+        )?;
+        commit(tx).await?;
+        Ok(res)
     }
 
     async fn insert_session(&self, row: SessionRow) -> Result<(), ApiError> {
         let scopes = serde_json::to_string(&row.scopes).map_err(|_| ApiError::StoreUnavailable)?;
-        on_pool!(
-            self,
+        let mut tx = self.begin_for_workspace(row.workspace_id).await?;
+        on_tx!(
+            &mut tx,
             "INSERT INTO agent_sessions (id, workspace_id, agent_id, dpop_jkt, scopes, expires_at, revoked_at, token_jti) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             |db, q| {
                 sqlx::query(q)
@@ -750,22 +831,24 @@ impl Store for SqlStore {
                     .bind(i64_from(row.expires_at)?)
                     .bind(row.revoked_at.map(i64_from).transpose()?)
                     .bind(row.token_jti)
-                    .execute(db)
+                    .execute(&mut **db)
                     .await
                     .map_err(map_db)?;
             }
         );
-        Ok(())
+        commit(tx).await
     }
 
-    async fn session(&self, id: Uuid) -> Result<SessionRow, ApiError> {
-        on_pool!(
-            self,
-            "SELECT id, workspace_id, agent_id, dpop_jkt, scopes, expires_at, revoked_at, token_jti FROM agent_sessions WHERE id = ?",
+    async fn session(&self, workspace_id: Uuid, id: Uuid) -> Result<SessionRow, ApiError> {
+        let mut tx = self.begin_for_workspace(workspace_id).await?;
+        let res = on_tx!(
+            &mut tx,
+            "SELECT id, workspace_id, agent_id, dpop_jkt, scopes, expires_at, revoked_at, token_jti FROM agent_sessions WHERE id = ? AND workspace_id = ?",
             |db, q| {
                 let row = sqlx::query(q)
                     .bind(id)
-                    .fetch_optional(db)
+                    .bind(workspace_id)
+                    .fetch_optional(&mut **db)
                     .await
                     .map_err(map_db)?;
                 let Some(row) = row else {
@@ -773,23 +856,28 @@ impl Store for SqlStore {
                 };
                 session_from!(&row)
             }
-        )
+        )?;
+        commit(tx).await?;
+        Ok(res)
     }
 
-    async fn revoke_session(&self, id: Uuid, at: u64) -> Result<(), ApiError> {
-        let changed = on_pool!(
-            self,
-            "UPDATE agent_sessions SET revoked_at = ? WHERE id = ?",
+    async fn revoke_session(&self, workspace_id: Uuid, id: Uuid, at: u64) -> Result<(), ApiError> {
+        let mut tx = self.begin_for_workspace(workspace_id).await?;
+        let changed = on_tx!(
+            &mut tx,
+            "UPDATE agent_sessions SET revoked_at = ? WHERE id = ? AND workspace_id = ?",
             |db, q| {
                 sqlx::query(q)
                     .bind(i64_from(at)?)
                     .bind(id)
-                    .execute(db)
+                    .bind(workspace_id)
+                    .execute(&mut **db)
                     .await
                     .map_err(map_db)?
                     .rows_affected()
             }
         );
+        commit(tx).await?;
         if changed == 0 {
             Err(ApiError::NotFound)
         } else {
@@ -804,15 +892,16 @@ impl Store for SqlStore {
         audit: AuditDraft,
     ) -> Result<(), ApiError> {
         ensure_stored(&version)?;
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_for_workspace(secret.workspace_id).await?;
         append_tx(&mut tx, audit).await?;
         let created = now_nanos();
-        on_tx!(&mut tx, "INSERT INTO secrets (id, workspace_id, name, status, created_at) VALUES (?, ?, ?, ?, ?)", |db, q| {
+        on_tx!(&mut tx, "INSERT INTO secrets (id, workspace_id, name, status, secret_format, created_at) VALUES (?, ?, ?, ?, ?, ?)", |db, q| {
             sqlx::query(q)
                 .bind(secret.id)
                 .bind(secret.workspace_id)
                 .bind(&secret.name)
                 .bind(&secret.status)
+                .bind(&secret.secret_format)
                 .bind(created)
                 .execute(&mut **db)
                 .await
@@ -823,40 +912,57 @@ impl Store for SqlStore {
         commit(tx).await
     }
 
-    async fn insert_version(&self, version: VersionRow, audit: AuditDraft) -> Result<(), ApiError> {
+    async fn insert_version(
+        &self,
+        mut version: VersionRow,
+        audit: AuditDraft,
+    ) -> Result<u32, ApiError> {
         ensure_stored(&version)?;
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_for_workspace(version.workspace_id).await?;
+        lock_secret_for_update_tx(&mut tx, version.workspace_id, version.secret_id).await?;
+        let next_v = next_secret_version_tx(&mut tx, version.secret_id).await?;
+        version.version = next_v;
         append_tx(&mut tx, audit).await?;
         insert_version_tx(&mut tx, &version, now_nanos()).await?;
-        commit(tx).await
+        commit(tx).await?;
+        Ok(next_v)
     }
 
     async fn secret_by_name(&self, workspace_id: Uuid, name: &str) -> Result<SecretRow, ApiError> {
-        let sql = "SELECT s.id, s.workspace_id, s.name, s.status, p.header_name, p.header_format, p.env_name, p.hosts, p.allow_proxy, p.allow_header, p.allow_env \
+        let sql = "SELECT s.id, s.workspace_id, s.name, s.status, s.secret_format, p.header_name, p.header_format, p.env_name, p.hosts, p.allow_proxy, p.allow_header, p.allow_env \
                    FROM secrets s JOIN secret_delivery_policies p ON p.secret_id = s.id \
                    WHERE s.workspace_id = ? AND s.name = ?";
-        on_pool!(self, sql, |db, q| {
+        let mut tx = self.begin_for_workspace(workspace_id).await?;
+        let res = on_tx!(&mut tx, sql, |db, q| {
             let row = sqlx::query(q)
                 .bind(workspace_id)
                 .bind(name)
-                .fetch_optional(db)
+                .fetch_optional(&mut **db)
                 .await
                 .map_err(map_db)?;
             match row {
                 Some(row) => secret_from!(&row),
                 None => Err(ApiError::NotFound),
             }
-        })
+        })?;
+        commit(tx).await?;
+        Ok(res)
     }
 
-    async fn latest_version(&self, secret_id: Uuid) -> Result<VersionRow, ApiError> {
-        on_pool!(
-            self,
-            &format!("{VERSION_COLS} WHERE secret_id = ? ORDER BY version DESC LIMIT 1"),
+    async fn latest_version(
+        &self,
+        workspace_id: Uuid,
+        secret_id: Uuid,
+    ) -> Result<VersionRow, ApiError> {
+        let mut tx = self.begin_for_workspace(workspace_id).await?;
+        let res = on_tx!(
+            &mut tx,
+            &format!("{VERSION_COLS} WHERE secret_id = ? AND workspace_id = ? ORDER BY version DESC LIMIT 1"),
             |db, q| {
                 let row = sqlx::query(q)
                     .bind(secret_id)
-                    .fetch_optional(db)
+                    .bind(workspace_id)
+                    .fetch_optional(&mut **db)
                     .await
                     .map_err(map_db)?;
                 match row {
@@ -864,38 +970,50 @@ impl Store for SqlStore {
                     None => Err(ApiError::NotFound),
                 }
             }
-        )
+        )?;
+        commit(tx).await?;
+        Ok(res)
     }
 
-    async fn versions_for_kek(&self, kek_id: Uuid) -> Result<Vec<VersionRow>, ApiError> {
-        on_pool!(
-            self,
-            &format!("{VERSION_COLS} WHERE kek_id = ? ORDER BY version"),
+    async fn versions_for_kek(
+        &self,
+        workspace_id: Uuid,
+        kek_id: Uuid,
+    ) -> Result<Vec<VersionRow>, ApiError> {
+        let mut tx = self.begin_for_workspace(workspace_id).await?;
+        let res = on_tx!(
+            &mut tx,
+            &format!("{VERSION_COLS} WHERE kek_id = ? AND workspace_id = ? AND wrap_mode = 'gateway' ORDER BY version"),
             |db, q| {
                 let rows = sqlx::query(q)
                     .bind(kek_id)
-                    .fetch_all(db)
+                    .bind(workspace_id)
+                    .fetch_all(&mut **db)
                     .await
                     .map_err(map_db)?;
-                rows.iter().map(|row| version_from!(row)).collect()
+                rows.iter().map(|row| version_from!(row)).collect::<Result<Vec<_>, _>>()
             }
-        )
+        )?;
+        commit(tx).await?;
+        Ok(res)
     }
 
     async fn update_wrap(
         &self,
+        workspace_id: Uuid,
         version_id: Uuid,
         expected_kek: Uuid,
         sealed: SealedSecret,
         new_kek: Uuid,
     ) -> Result<bool, ApiError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_for_workspace(workspace_id).await?;
         let current = on_tx!(
             &mut tx,
-            "SELECT kek_id, wrap_mode FROM secret_versions WHERE id = ?",
+            "SELECT kek_id, wrap_mode FROM secret_versions WHERE id = ? AND workspace_id = ?",
             |db, q| {
                 let row = sqlx::query(q)
                     .bind(version_id)
+                    .bind(workspace_id)
                     .fetch_optional(&mut **db)
                     .await
                     .map_err(map_db)?;
@@ -920,7 +1038,7 @@ impl Store for SqlStore {
         }
         on_tx!(
             &mut tx,
-            "UPDATE secret_versions SET dek_wrap_alg = ?, dek_wrap_nonce = ?, dek_wrapped = ?, kek_id = ? WHERE id = ? AND kek_id = ?",
+            "UPDATE secret_versions SET dek_wrap_alg = ?, dek_wrap_nonce = ?, dek_wrapped = ?, kek_id = ? WHERE id = ? AND workspace_id = ? AND kek_id = ?",
             |db, q| {
                 sqlx::query(q)
                     .bind(&sealed.dek_wrap_alg)
@@ -928,6 +1046,7 @@ impl Store for SqlStore {
                     .bind(sealed.dek_wrapped.as_slice())
                     .bind(new_kek)
                     .bind(version_id)
+                    .bind(workspace_id)
                     .bind(expected_kek)
                     .execute(&mut **db)
                     .await
@@ -1050,30 +1169,31 @@ impl Store for SqlStore {
     }
 
     async fn revoke_workspace_sessions(&self, workspace_id: Uuid, at: u64) -> Result<(), ApiError> {
-        on_pool!(
-            self,
-            "INSERT INTO revoked_jtis (jti, workspace_id, expires_at) SELECT token_jti, workspace_id, expires_at FROM agent_sessions WHERE workspace_id = ? AND token_jti IS NOT NULL AND revoked_at IS NULL",
+        let mut tx = self.begin().await?;
+        on_tx!(
+            &mut tx,
+            "INSERT INTO revoked_jtis (jti, workspace_id, expires_at) SELECT token_jti, workspace_id, expires_at FROM agent_sessions WHERE workspace_id = ? AND token_jti IS NOT NULL AND revoked_at IS NULL ON CONFLICT (jti) DO NOTHING",
             |db, q| {
                 sqlx::query(q)
                     .bind(workspace_id)
-                    .execute(db)
+                    .execute(&mut **db)
                     .await
                     .map_err(map_db)?;
             }
         );
-        on_pool!(
-            self,
+        on_tx!(
+            &mut tx,
             "UPDATE agent_sessions SET revoked_at = ? WHERE workspace_id = ? AND revoked_at IS NULL",
             |db, q| {
                 sqlx::query(q)
                     .bind(i64_from(at)?)
                     .bind(workspace_id)
-                    .execute(db)
+                    .execute(&mut **db)
                     .await
                     .map_err(map_db)?;
             }
         );
-        Ok(())
+        commit(tx).await
     }
 
     async fn revoke_workspace_credentials(
@@ -1290,7 +1410,7 @@ impl Store for SqlStore {
         let mut tx = self.begin().await?;
         on_tx!(
             &mut tx,
-            "INSERT INTO workspace_keys (id, workspace_id, encapsulation_key, kem_suite, created_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO workspace_keys (id, workspace_id, encapsulation_key, kem_suite, created_at, active) VALUES (?, ?, ?, ?, ?, ?)",
             |db, q| {
                 sqlx::query(q)
                     .bind(row.id)
@@ -1298,6 +1418,7 @@ impl Store for SqlStore {
                     .bind(row.encapsulation_key.as_slice())
                     .bind(&row.kem_suite)
                     .bind(created)
+                    .bind(true)
                     .execute(&mut **db)
                     .await
                     .map_err(map_db)?;
@@ -1329,10 +1450,12 @@ impl Store for SqlStore {
         append_tx(&mut tx, audit).await?;
         on_tx!(
             &mut tx,
-            "DELETE FROM workspace_keys WHERE workspace_id = ?",
+            "UPDATE workspace_keys SET active = ? WHERE workspace_id = ? AND active = ?",
             |db, q| {
                 sqlx::query(q)
+                    .bind(false)
                     .bind(row.workspace_id)
+                    .bind(true)
                     .execute(&mut **db)
                     .await
                     .map_err(map_db)?;
@@ -1340,7 +1463,7 @@ impl Store for SqlStore {
         );
         on_tx!(
             &mut tx,
-            "INSERT INTO workspace_keys (id, workspace_id, encapsulation_key, kem_suite, created_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO workspace_keys (id, workspace_id, encapsulation_key, kem_suite, created_at, active) VALUES (?, ?, ?, ?, ?, ?)",
             |db, q| {
                 sqlx::query(q)
                     .bind(row.id)
@@ -1348,6 +1471,7 @@ impl Store for SqlStore {
                     .bind(row.encapsulation_key.as_slice())
                     .bind(&row.kem_suite)
                     .bind(created)
+                    .bind(true)
                     .execute(&mut **db)
                     .await
                     .map_err(map_db)?;
@@ -1371,10 +1495,11 @@ impl Store for SqlStore {
     async fn workspace_key(&self, workspace_id: Uuid) -> Result<WorkspaceKeyRow, ApiError> {
         on_pool!(
             self,
-            "SELECT id, workspace_id, encapsulation_key, kem_suite FROM workspace_keys WHERE workspace_id = ?",
+            "SELECT id, workspace_id, encapsulation_key, kem_suite, active FROM workspace_keys WHERE workspace_id = ? AND active = ?",
             |db, q| {
                 let row = sqlx::query(q)
                     .bind(workspace_id)
+                    .bind(true)
                     .fetch_optional(db)
                     .await
                     .map_err(map_db)?
@@ -1384,6 +1509,7 @@ impl Store for SqlStore {
                     workspace_id: row.try_get("workspace_id").map_err(map_db)?,
                     encapsulation_key: row.try_get("encapsulation_key").map_err(map_db)?,
                     kem_suite: row.try_get("kem_suite").map_err(map_db)?,
+                    active: row.try_get("active").map_err(map_db)?,
                 })
             }
         )
@@ -1484,7 +1610,7 @@ impl Store for SqlStore {
     ) -> Result<(), ApiError> {
         on_pool!(
             self,
-            "INSERT INTO revoked_jtis (jti, workspace_id, expires_at) VALUES (?, ?, ?)",
+            "INSERT INTO revoked_jtis (jti, workspace_id, expires_at) VALUES (?, ?, ?) ON CONFLICT (jti) DO NOTHING",
             |db, q| {
                 sqlx::query(q)
                     .bind(jti)
@@ -1498,14 +1624,21 @@ impl Store for SqlStore {
         )
     }
 
-    async fn jti_is_revoked(&self, jti: Uuid, now: u64) -> Result<bool, ApiError> {
-        on_pool!(
-            self,
-            "SELECT expires_at FROM revoked_jtis WHERE jti = ?",
+    async fn jti_is_revoked(
+        &self,
+        workspace_id: Uuid,
+        jti: Uuid,
+        now: u64,
+    ) -> Result<bool, ApiError> {
+        let mut tx = self.begin_for_workspace(workspace_id).await?;
+        let res = on_tx!(
+            &mut tx,
+            "SELECT expires_at FROM revoked_jtis WHERE jti = ? AND workspace_id = ?",
             |db, q| {
                 let row = sqlx::query(q)
                     .bind(jti)
-                    .fetch_optional(db)
+                    .bind(workspace_id)
+                    .fetch_optional(&mut **db)
                     .await
                     .map_err(map_db)?;
                 let Some(row) = row else {
@@ -1514,7 +1647,9 @@ impl Store for SqlStore {
                 let expires: i64 = row.try_get("expires_at").map_err(map_db)?;
                 Ok(u64_from(expires)? > now)
             }
-        )
+        )?;
+        commit(tx).await?;
+        Ok(res)
     }
 
     async fn claim_dpop_jti(
@@ -1593,25 +1728,29 @@ impl Store for SqlStore {
 
     async fn finish_rewrap_job(
         &self,
+        workspace_id: Uuid,
         id: Uuid,
         status: &str,
         wrapped_count: u64,
     ) -> Result<(), ApiError> {
-        let changed = on_pool!(
-            self,
-            "UPDATE rewrap_jobs SET status = ?, wrapped_count = ?, finished_at = ? WHERE id = ?",
+        let mut tx = self.begin_for_workspace(workspace_id).await?;
+        let changed = on_tx!(
+            &mut tx,
+            "UPDATE rewrap_jobs SET status = ?, wrapped_count = ?, finished_at = ? WHERE id = ? AND workspace_id = ?",
             |db, q| {
                 sqlx::query(q)
                     .bind(status)
                     .bind(i64::try_from(wrapped_count).unwrap_or(i64::MAX))
                     .bind(now_nanos())
                     .bind(id)
-                    .execute(db)
+                    .bind(workspace_id)
+                    .execute(&mut **db)
                     .await
                     .map_err(map_db)?
                     .rows_affected()
             }
         );
+        commit(tx).await?;
         if changed == 0 {
             Err(ApiError::NotFound)
         } else {
@@ -1648,7 +1787,7 @@ impl Store for SqlStore {
         append_tx(&mut tx, audit).await?;
         on_tx!(
             &mut tx,
-            "INSERT INTO byos_seats (id, workspace_id, provider, label, plan, account_hint, secret_name, priority, enabled, cooldown_until, cooldown_reason, token_expires_at, renewal_lease_owner, renewal_lease_until, renewal_fence, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO byos_seats (id, workspace_id, provider, label, plan, account_hint, secret_name, secret_format, priority, enabled, cooldown_until, cooldown_reason, token_expires_at, renewal_lease_owner, renewal_lease_until, renewal_fence, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             |db, q| {
                 sqlx::query(q)
                     .bind(row.id)
@@ -1658,6 +1797,7 @@ impl Store for SqlStore {
                     .bind(&row.plan)
                     .bind(&row.account_hint)
                     .bind(&row.secret_name)
+                    .bind(&row.secret_format)
                     .bind(priority)
                     .bind(row.enabled)
                     .bind(row.cooldown_until.map(i64_from).transpose()?)
@@ -1852,8 +1992,8 @@ impl Store for SqlStore {
         now: u64,
         lease_until: u64,
         audit: AuditDraft,
-    ) -> Result<ByosSeatRow, ApiError> {
-        let mut tx = self.begin().await?;
+    ) -> Result<(ByosSeatRow, Option<VersionRow>), ApiError> {
+        let mut tx = self.begin_for_workspace(workspace_id).await?;
         let _ = load_byos_seat_tx(&mut tx, workspace_id, id).await?;
         let changed = on_tx!(
             &mut tx,
@@ -1877,6 +2017,62 @@ impl Store for SqlStore {
         }
         append_tx(&mut tx, audit).await?;
         let seat = load_byos_seat_tx(&mut tx, workspace_id, id).await?;
+        let current_version = on_tx!(
+            &mut tx,
+            &format!(
+                "{VERSION_COLS} WHERE workspace_id = ? AND secret_id = (SELECT id FROM secrets WHERE workspace_id = ? AND name = ?) ORDER BY version DESC LIMIT 1"
+            ),
+            |db, q| {
+                let row = sqlx::query(q)
+                    .bind(workspace_id)
+                    .bind(workspace_id)
+                    .bind(&seat.secret_name)
+                    .fetch_optional(&mut **db)
+                    .await
+                    .map_err(map_db)?;
+                match row {
+                    Some(row) => {
+                        let v = version_from!(&row)?;
+                        Ok((v.wrap_mode == WrapMode::E2e).then_some(v))
+                    }
+                    None => Ok(None),
+                }
+            }
+        )?;
+        commit(tx).await?;
+        Ok((seat, current_version))
+    }
+
+    async fn release_byos_renewal_lease(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        fence: u64,
+        now: u64,
+        audit: AuditDraft,
+    ) -> Result<ByosSeatRow, ApiError> {
+        let mut tx = self.begin_for_workspace(workspace_id).await?;
+        let _ = load_byos_seat_tx(&mut tx, workspace_id, id).await?;
+        let changed = on_tx!(
+            &mut tx,
+            "UPDATE byos_seats SET renewal_lease_owner = NULL, renewal_lease_until = NULL, updated_at = ? WHERE workspace_id = ? AND id = ? AND renewal_fence = ? AND renewal_lease_owner IS NOT NULL",
+            |db, q| {
+                sqlx::query(q)
+                    .bind(i64_from(now)?)
+                    .bind(workspace_id)
+                    .bind(id)
+                    .bind(i64_from(fence)?)
+                    .execute(&mut **db)
+                    .await
+                    .map_err(map_db)?
+                    .rows_affected()
+            }
+        );
+        if changed == 0 {
+            return Err(ApiError::Conflict);
+        }
+        append_tx(&mut tx, audit).await?;
+        let seat = load_byos_seat_tx(&mut tx, workspace_id, id).await?;
         commit(tx).await?;
         Ok(seat)
     }
@@ -1888,15 +2084,15 @@ impl Store for SqlStore {
         fence: u64,
         now: u64,
         token_expires_at: Option<u64>,
-        version: VersionRow,
+        mut version: VersionRow,
         audit: AuditDraft,
     ) -> Result<ByosSeatRow, ApiError> {
         ensure_stored(&version)?;
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_for_workspace(workspace_id).await?;
         let _ = load_byos_seat_tx(&mut tx, workspace_id, seat_id).await?;
         let changed = on_tx!(
             &mut tx,
-            "UPDATE byos_seats SET token_expires_at = ?, cooldown_until = NULL, cooldown_reason = NULL, renewal_lease_owner = NULL, renewal_lease_until = NULL, updated_at = ? WHERE workspace_id = ? AND id = ? AND renewal_fence = ? AND renewal_lease_until IS NOT NULL AND renewal_lease_until > ?",
+            "UPDATE byos_seats SET token_expires_at = ?, cooldown_until = NULL, cooldown_reason = NULL, renewal_lease_owner = NULL, renewal_lease_until = NULL, updated_at = ? WHERE workspace_id = ? AND id = ? AND renewal_fence = ? AND renewal_lease_owner IS NOT NULL",
             |db, q| {
                 sqlx::query(q)
                     .bind(token_expires_at.map(i64_from).transpose()?)
@@ -1904,7 +2100,6 @@ impl Store for SqlStore {
                     .bind(workspace_id)
                     .bind(seat_id)
                     .bind(i64_from(fence)?)
-                    .bind(i64_from(now)?)
                     .execute(&mut **db)
                     .await
                     .map_err(map_db)?
@@ -1914,6 +2109,8 @@ impl Store for SqlStore {
         if changed == 0 {
             return Err(ApiError::Conflict);
         }
+        lock_secret_for_update_tx(&mut tx, workspace_id, version.secret_id).await?;
+        version.version = next_secret_version_tx(&mut tx, version.secret_id).await?;
         append_tx(&mut tx, audit).await?;
         insert_version_tx(&mut tx, &version, now_nanos()).await?;
         let seat = load_byos_seat_tx(&mut tx, workspace_id, seat_id).await?;
@@ -1922,7 +2119,7 @@ impl Store for SqlStore {
     }
 }
 
-const BYOS_SEAT_COLS: &str = "SELECT id, workspace_id, provider, label, plan, account_hint, secret_name, priority, enabled, cooldown_until, cooldown_reason, token_expires_at, renewal_lease_owner, renewal_lease_until, renewal_fence, created_at, updated_at FROM byos_seats";
+const BYOS_SEAT_COLS: &str = "SELECT id, workspace_id, provider, label, plan, account_hint, secret_name, secret_format, priority, enabled, cooldown_until, cooldown_reason, token_expires_at, renewal_lease_owner, renewal_lease_until, renewal_fence, created_at, updated_at FROM byos_seats";
 
 async fn load_byos_seat_tx(
     tx: &mut SqlTx<'_>,
@@ -1958,7 +2155,7 @@ fn map_db_conflict(err: sqlx::Error) -> ApiError {
     }
 }
 
-const VERSION_COLS: &str = "SELECT id, secret_id, workspace_id, version, payload_alg, payload_nonce, payload_ciphertext, dek_wrap_alg, dek_wrap_nonce, dek_wrapped, kek_id, wrap_mode, e2e_encapsulation, plaintext_len FROM secret_versions";
+const VERSION_COLS: &str = "SELECT id, secret_id, workspace_id, version, payload_alg, payload_nonce, payload_ciphertext, dek_wrap_alg, dek_wrap_nonce, dek_wrapped, kek_id, wrap_mode, e2e_encapsulation, workspace_key_id, plaintext_len FROM secret_versions";
 
 const AUDIT_COLS: &str = "SELECT workspace_id, seq, agent_id, agent_seq, event_type, occurred_at, payload, prev_hash, hash, agent_prev_hash, agent_hash FROM audit_events";
 
@@ -2010,6 +2207,36 @@ async fn insert_policy_tx(
     Ok(())
 }
 
+#[cfg(unix)]
+fn sqlite_file_path(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))?;
+    let path = rest.split('?').next()?;
+    if path.is_empty() || path == ":memory:" {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+async fn next_secret_version_tx(tx: &mut SqlTx<'_>, secret_id: Uuid) -> Result<u32, ApiError> {
+    let max_v: i32 = on_tx!(
+        tx,
+        "SELECT COALESCE(MAX(version), 0) AS max_v FROM secret_versions WHERE secret_id = ?",
+        |db, q| {
+            let row = sqlx::query(q)
+                .bind(secret_id)
+                .fetch_one(&mut **db)
+                .await
+                .map_err(map_db)?;
+            row.try_get("max_v").map_err(map_db)?
+        }
+    );
+    let max_u32 = u32::try_from(max_v).map_err(|_| ApiError::StoreUnavailable)?;
+    max_u32.checked_add(1).ok_or(ApiError::BadRequest)
+}
+
 async fn insert_version_tx(
     tx: &mut SqlTx<'_>,
     version: &VersionRow,
@@ -2017,7 +2244,7 @@ async fn insert_version_tx(
 ) -> Result<(), ApiError> {
     on_tx!(
         tx,
-        "INSERT INTO secret_versions (id, secret_id, workspace_id, version, payload_alg, payload_nonce, payload_ciphertext, dek_wrap_alg, dek_wrap_nonce, dek_wrapped, kek_id, wrap_mode, e2e_encapsulation, plaintext_len, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO secret_versions (id, secret_id, workspace_id, version, payload_alg, payload_nonce, payload_ciphertext, dek_wrap_alg, dek_wrap_nonce, dek_wrapped, kek_id, wrap_mode, e2e_encapsulation, workspace_key_id, plaintext_len, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         |db, q| {
             sqlx::query(q)
                 .bind(version.id)
@@ -2033,6 +2260,7 @@ async fn insert_version_tx(
                 .bind(version.kek_id)
                 .bind(version.wrap_mode.as_str())
                 .bind(version.e2e_encapsulation.as_deref())
+                .bind(version.workspace_key_id)
                 .bind(i32::try_from(version.sealed.plaintext_len).unwrap_or(i32::MAX))
                 .bind(created)
                 .execute(&mut **db)

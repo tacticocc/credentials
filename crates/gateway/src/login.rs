@@ -8,16 +8,19 @@
 //! provider run at once; further requests get 503 instead of queueing.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Json;
 use credentials_edge::{finish_browser_login, start_browser_login, OidcClient};
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
 use crate::http::AppState;
@@ -32,10 +35,28 @@ pub const MAX_PENDING: usize = 10_000;
 pub const MAX_SESSIONS: usize = 100_000;
 /// Most identity-provider round trips in flight.
 pub const MAX_IDP_CALLS: usize = 16;
+/// Rate limit window for unauthenticated `GET /v1/login`.
+pub const LOGIN_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum `GET /v1/login` starts accepted per peer IP per [`LOGIN_RATE_WINDOW`].
+pub const MAX_LOGIN_STARTS_PER_WINDOW: usize = 30;
+/// Maximum `GET /v1/login` starts accepted globally per [`LOGIN_RATE_WINDOW`].
+pub const MAX_LOGIN_STARTS_GLOBAL_PER_WINDOW: usize = 600;
+/// Maximum tracked peer IP rate-limit buckets.
+pub const MAX_LOGIN_RATE_BUCKETS: usize = 4_096;
 
 struct Expiring {
     value: String,
     expires: Instant,
+}
+
+struct RateWindow {
+    window_start: Instant,
+    count: usize,
+}
+
+struct LoginRateLimiter {
+    global: RateWindow,
+    per_ip: HashMap<Option<IpAddr>, RateWindow>,
 }
 
 pub struct LoginHub {
@@ -44,6 +65,7 @@ pub struct LoginHub {
     pending: Mutex<HashMap<String, Expiring>>,
     sessions: Mutex<HashMap<String, Expiring>>,
     idp_calls: Semaphore,
+    rate: Mutex<LoginRateLimiter>,
 }
 
 /// A poisoned lock still holds a usable map, so recover it instead of panicking.
@@ -124,14 +146,64 @@ impl LoginHub {
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             idp_calls: Semaphore::new(MAX_IDP_CALLS),
+            rate: Mutex::new(LoginRateLimiter {
+                global: RateWindow {
+                    window_start: Instant::now(),
+                    count: 0,
+                },
+                per_ip: HashMap::new(),
+            }),
         }
+    }
+
+    fn allow_login_start(&self, peer_ip: Option<IpAddr>, now: Instant) -> bool {
+        let mut limiter = self
+            .rate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if now.duration_since(limiter.global.window_start) >= LOGIN_RATE_WINDOW {
+            limiter.global.window_start = now;
+            limiter.global.count = 0;
+        }
+        if limiter.global.count >= MAX_LOGIN_STARTS_GLOBAL_PER_WINDOW {
+            return false;
+        }
+        if !limiter.per_ip.contains_key(&peer_ip) && limiter.per_ip.len() >= MAX_LOGIN_RATE_BUCKETS
+        {
+            limiter
+                .per_ip
+                .retain(|_, w| now.duration_since(w.window_start) < LOGIN_RATE_WINDOW);
+            if limiter.per_ip.len() >= MAX_LOGIN_RATE_BUCKETS {
+                return false;
+            }
+        }
+        let bucket = limiter.per_ip.entry(peer_ip).or_insert(RateWindow {
+            window_start: now,
+            count: 0,
+        });
+        if now.duration_since(bucket.window_start) >= LOGIN_RATE_WINDOW {
+            bucket.window_start = now;
+            bucket.count = 0;
+        }
+        if bucket.count >= MAX_LOGIN_STARTS_PER_WINDOW {
+            return false;
+        }
+        bucket.count += 1;
+        limiter.global.count += 1;
+        true
     }
 }
 
-pub async fn begin(State(state): State<AppState>) -> Response {
+pub async fn begin(State(state): State<AppState>, extensions: axum::http::Extensions) -> Response {
     let Some(login) = &state.login else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let peer_ip = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    if !login.allow_login_start(peer_ip, Instant::now()) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
     // Refuse before calling the identity provider when the table is full.
     {
         let mut pending = locked(&login.pending);
@@ -186,8 +258,12 @@ pub async fn callback(
     let Some(login) = &state.login else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let cookie_state = cookie(&headers, "credentials_login");
-    if cookie_state.as_deref() != Some(query.state.as_str()) {
+    let Some(cookie_state) = cookie(&headers, "credentials_login") else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let cookie_digest = Sha256::digest(cookie_state.as_bytes());
+    let query_digest = Sha256::digest(query.state.as_bytes());
+    if !bool::from(cookie_digest.as_slice().ct_eq(query_digest.as_slice())) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let verifier = take_live(&mut locked(&login.pending), &query.state, Instant::now());
@@ -251,8 +327,32 @@ pub async fn session(State(state): State<AppState>, headers: HeaderMap) -> Respo
 
 pub async fn dashboard() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+            ),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
         include_str!("../../../dashboard/index.html"),
+    )
+}
+
+pub async fn dashboard_js() -> impl IntoResponse {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("../../../dashboard/dashboard.js"),
     )
 }
 
@@ -360,5 +460,29 @@ mod tests {
         assert!(plain.contains("Max-Age=3600"));
         assert!(!plain.contains("Secure"));
         assert!(cookie_attrs(true, PENDING_TTL).ends_with("; Secure"));
+    }
+
+    #[test]
+    fn per_ip_login_rate_limit_does_not_lock_out_other_clients() {
+        let hub = LoginHub::new(
+            "https://idp.example.com".into(),
+            "client-id".into(),
+            "https://gw.example.com/v1/login/callback".into(),
+            None,
+        );
+        let now = Instant::now();
+        let ip_a: IpAddr = "198.51.100.1".parse().unwrap();
+        let ip_b: IpAddr = "198.51.100.2".parse().unwrap();
+        for _ in 0..MAX_LOGIN_STARTS_PER_WINDOW {
+            assert!(hub.allow_login_start(Some(ip_a), now));
+        }
+        assert!(
+            !hub.allow_login_start(Some(ip_a), now),
+            "IP A must be rate-limited after 30 starts"
+        );
+        assert!(
+            hub.allow_login_start(Some(ip_b), now),
+            "IP B must not be locked out by IP A"
+        );
     }
 }

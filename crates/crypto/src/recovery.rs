@@ -39,6 +39,7 @@ impl KitParams {
     }
 
     /// Fast parameters for tests. Not a production default.
+    #[cfg(any(test, feature = "test-util"))]
     pub fn test(salt: [u8; 16]) -> Self {
         Self {
             memory_kib: 8,
@@ -259,11 +260,26 @@ pub fn open_recovery_kit(
     key32(plain)
 }
 
+pub const MAX_KIT_MEMORY_KIB: u32 = 262_144;
+pub const MAX_KIT_TIME_COST: u32 = 20;
+pub const MAX_KIT_PARALLELISM: u32 = 4;
+
+#[cfg(any(test, feature = "test-util"))]
+const MIN_KIT_MEMORY_KIB: u32 = 8;
+#[cfg(not(any(test, feature = "test-util")))]
+const MIN_KIT_MEMORY_KIB: u32 = 19_456;
+
 pub fn derive_kit_key(
     secret: &[u8],
     params: &KitParams,
 ) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
     use argon2::{Algorithm, Argon2, Params, Version};
+    if !(MIN_KIT_MEMORY_KIB..=MAX_KIT_MEMORY_KIB).contains(&params.memory_kib)
+        || !(1..=MAX_KIT_TIME_COST).contains(&params.time_cost)
+        || !(1..=MAX_KIT_PARALLELISM).contains(&params.parallelism)
+    {
+        return Err(CryptoError::Kdf);
+    }
     let built = Params::new(
         params.memory_kib,
         params.time_cost,
@@ -356,5 +372,55 @@ mod tests {
         assert_eq!(params.memory_kib, 65_536);
         assert_eq!(params.time_cost, 3);
         assert_eq!(params.parallelism, 1);
+    }
+
+    #[test]
+    fn kit_parameters_enforce_work_factor_bounds() {
+        let workspace_id = Uuid::now_v7();
+        let workspace_key = [42u8; 32];
+        let secret = b"recovery-kit-secret";
+
+        // Excessive memory_kib (> 262_144 KiB) rejected (prevents OOM DoS)
+        let too_much_mem = KitParams {
+            memory_kib: 512_000,
+            time_cost: 3,
+            parallelism: 1,
+            salt: [1u8; 16],
+        };
+        assert!(seal_recovery_kit(secret, workspace_id, &workspace_key, &too_much_mem).is_err());
+
+        // Zero time_cost rejected
+        let zero_time = KitParams {
+            memory_kib: 64,
+            time_cost: 0,
+            parallelism: 1,
+            salt: [1u8; 16],
+        };
+        assert!(seal_recovery_kit(secret, workspace_id, &workspace_key, &zero_time).is_err());
+
+        // Excessive time_cost (> 20) rejected
+        let huge_time = KitParams {
+            memory_kib: 64,
+            time_cost: 21,
+            parallelism: 1,
+            salt: [1u8; 16],
+        };
+        assert!(seal_recovery_kit(secret, workspace_id, &workspace_key, &huge_time).is_err());
+
+        // Parallelism 0 and > 4 rejected
+        let zero_par = KitParams {
+            memory_kib: 64,
+            time_cost: 1,
+            parallelism: 0,
+            salt: [1u8; 16],
+        };
+        assert!(seal_recovery_kit(secret, workspace_id, &workspace_key, &zero_par).is_err());
+        let huge_par = KitParams {
+            memory_kib: 64,
+            time_cost: 1,
+            parallelism: 5,
+            salt: [1u8; 16],
+        };
+        assert!(seal_recovery_kit(secret, workspace_id, &workspace_key, &huge_par).is_err());
     }
 }

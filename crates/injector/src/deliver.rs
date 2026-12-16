@@ -7,9 +7,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::grant::{safe_header_text, GrantDelivery, HttpMethod, VerifiedGrant};
+use crate::grant::{safe_header_text, GrantDelivery, HttpMethod, SecretFormat, VerifiedGrant};
 use crate::intent::AuthorizedGrant;
 use crate::json::{handoff_json, sha256_hex};
+use crate::net::PublicOnlyResolver;
+use crate::oauth::OAuthBundle;
 use crate::{InjectorError, ReplayCache};
 
 /// Largest upstream response body the injector returns.
@@ -70,6 +72,7 @@ impl ReqwestTransport {
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .https_only(true)
+            .dns_resolver(PublicOnlyResolver)
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
             .timeout(Duration::from_secs(TOTAL_TIMEOUT_SECS))
             .build()
@@ -80,6 +83,11 @@ impl ReqwestTransport {
 
 impl Transport for ReqwestTransport {
     async fn send(&self, request: Outbound) -> Result<UpstreamResponse, InjectorError> {
+        if request.url.scheme() != "https"
+            || !matches!(request.url.host(), Some(url::Host::Domain(_)))
+        {
+            return Err(InjectorError::Url);
+        }
         let method = match request.method {
             HttpMethod::Get => reqwest::Method::GET,
             HttpMethod::Head => reqwest::Method::HEAD,
@@ -271,10 +279,25 @@ async fn perform_delivery<T: Transport>(
 ) -> Result<Delivered, InjectorError> {
     // Freshness was checked again immediately before this function. The
     // durable claim is already synchronized, so every path below is consumed.
+    let secret_format = grant.secret_format();
     match grant.delivery() {
         GrantDelivery::Proxy(policy) => {
             let secret = grant.open(decapsulation_key)?;
-            let header_value = format_header(&policy.header_format, &secret)?;
+            let oauth_bundle = match secret_format {
+                SecretFormat::Raw => None,
+                SecretFormat::OAuthBundleV1 => {
+                    let bundle = OAuthBundle::from_json_bytes(&secret)?;
+                    if bundle.access_token.is_empty() {
+                        return Err(InjectorError::OAuthRenewal);
+                    }
+                    Some(bundle)
+                }
+            };
+            let inject_slice = match &oauth_bundle {
+                Some(bundle) => bundle.access_token.as_bytes(),
+                None => secret.as_slice(),
+            };
+            let header_value = format_header(&policy.header_format, inject_slice)?;
             let outbound = Outbound {
                 method: policy.method,
                 url: policy.url.clone(),
@@ -288,9 +311,13 @@ async fn perform_delivery<T: Transport>(
                 response.body.zeroize();
                 return Err(InjectorError::ResponseTooLarge);
             }
-            if contains(&response.body, &secret)
+            let reflected = contains(&response.body, &secret)
                 || contains(&response.body, header_value.as_bytes())
-            {
+                || oauth_bundle.as_ref().is_some_and(|bundle| {
+                    contains(&response.body, bundle.access_token.as_bytes())
+                        || contains(&response.body, bundle.refresh_token.as_bytes())
+                });
+            if reflected {
                 response.body.zeroize();
                 return Err(InjectorError::Reflected);
             }
@@ -304,20 +331,43 @@ async fn perform_delivery<T: Transport>(
             header_format,
         } => {
             let secret = grant.open(decapsulation_key)?;
+            let value = match secret_format {
+                SecretFormat::Raw => format_header(header_format, &secret)?,
+                SecretFormat::OAuthBundleV1 => {
+                    let bundle = OAuthBundle::from_json_bytes(&secret)?;
+                    if bundle.access_token.is_empty() {
+                        return Err(InjectorError::OAuthRenewal);
+                    }
+                    format_header(header_format, bundle.access_token.as_bytes())?
+                }
+            };
             Ok(Delivered::Header(HeaderHandoff {
                 header_name: header_name.clone(),
-                value: format_header(header_format, &secret)?,
+                value,
             }))
         }
         GrantDelivery::Env { env_name } => {
             let secret = grant.open(decapsulation_key)?;
-            let text = std::str::from_utf8(&secret).map_err(|_| InjectorError::HeaderValue)?;
-            if text.contains('\0') {
+            let text_owned = match secret_format {
+                SecretFormat::Raw => {
+                    let text =
+                        std::str::from_utf8(&secret).map_err(|_| InjectorError::HeaderValue)?;
+                    Zeroizing::new(text.to_owned())
+                }
+                SecretFormat::OAuthBundleV1 => {
+                    let bundle = OAuthBundle::from_json_bytes(&secret)?;
+                    if bundle.access_token.is_empty() {
+                        return Err(InjectorError::OAuthRenewal);
+                    }
+                    bundle.access_token
+                }
+            };
+            if text_owned.contains('\0') {
                 return Err(InjectorError::HeaderValue);
             }
             Ok(Delivered::Env(EnvHandoff {
                 env_name: env_name.clone(),
-                value: Zeroizing::new(text.to_owned()),
+                value: text_owned,
             }))
         }
     }

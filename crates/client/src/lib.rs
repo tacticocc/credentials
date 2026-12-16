@@ -6,7 +6,7 @@
 
 mod tls;
 
-pub use tls::{hybrid_config, hybrid_http, HYBRID_GROUP};
+pub use tls::{hybrid_config, hybrid_http, hybrid_http_https_only, HYBRID_GROUP};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -40,8 +41,8 @@ pub struct DpopKey {
 
 impl DpopKey {
     pub fn generate() -> Self {
-        let mut seed = [0u8; 32];
-        getrandom::fill(&mut seed).expect("os randomness");
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *seed).expect("os randomness");
         let signing = SigningKey::from_bytes(&seed);
         let x_b64 = b64url(&signing.verifying_key().to_bytes());
         Self { signing, x_b64 }
@@ -75,9 +76,40 @@ impl DpopKey {
 }
 
 impl CredentialsClient {
+    /// Build a client for `base`.
+    ///
+    /// Non-loopback or `https://` targets enforce HTTPS-only TLS 1.3 with
+    /// post-quantum `X25519MLKEM768`, no redirects, and no environment proxy.
+    /// Loopback `http://` targets (local dev/tests) still disable redirects
+    /// and proxies.
     pub fn new(base: impl Into<String>) -> Self {
+        let base = base.into().trim_end_matches('/').to_owned();
+        let http = if is_loopback_http(&base) {
+            tls::hybrid_http(false)
+        } else {
+            tls::hybrid_http_https_only(true)
+        };
         Self {
-            http: tls::hybrid_http(false),
+            http,
+            base,
+            credential: None,
+        }
+    }
+
+    /// Build a strict HTTPS-only client requiring hybrid PQ TLS 1.3
+    /// (`X25519MLKEM768`).
+    pub fn new_hybrid(base: impl Into<String>) -> Self {
+        Self {
+            http: tls::hybrid_http_https_only(true),
+            base: base.into().trim_end_matches('/').to_owned(),
+            credential: None,
+        }
+    }
+
+    /// Build a client with a caller-supplied [`reqwest::Client`].
+    pub fn with_http(base: impl Into<String>, http: reqwest::Client) -> Self {
+        Self {
+            http,
             base: base.into().trim_end_matches('/').to_owned(),
             credential: None,
         }
@@ -247,14 +279,13 @@ impl CredentialsClient {
             body["content_type"] = serde_json::Value::from(content_type);
         }
         let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| ClientError::Decode)?,
-        );
-        headers.insert(
-            "dpop",
-            HeaderValue::from_str(dpop).map_err(|_| ClientError::Decode)?,
-        );
+        let mut auth_val =
+            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| ClientError::Decode)?;
+        auth_val.set_sensitive(true);
+        headers.insert(AUTHORIZATION, auth_val);
+        let mut dpop_val = HeaderValue::from_str(dpop).map_err(|_| ClientError::Decode)?;
+        dpop_val.set_sensitive(true);
+        headers.insert("dpop", dpop_val);
         self.send(
             self.http
                 .post(format!("{}/v1/inject", self.base))
@@ -382,10 +413,9 @@ impl CredentialsClient {
     fn auth(&self) -> Option<HeaderMap> {
         let credential = self.credential.as_ref()?;
         let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {credential}")).ok()?,
-        );
+        let mut auth_val = HeaderValue::from_str(&format!("Bearer {credential}")).ok()?;
+        auth_val.set_sensitive(true);
+        headers.insert(AUTHORIZATION, auth_val);
         Some(headers)
     }
 
@@ -420,10 +450,20 @@ impl CredentialsClient {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct WorkspaceCreated {
     pub id: Uuid,
     pub credential: String,
+}
+
+impl std::fmt::Debug for WorkspaceCreated {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WorkspaceCreated")
+            .field("id", &self.id)
+            .field("credential", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -438,17 +478,38 @@ pub struct AgentCreated {
     pub id: Uuid,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct SessionCreated {
     pub session_id: Uuid,
     pub token: String,
     pub expires_at: u64,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+impl std::fmt::Debug for SessionCreated {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SessionCreated")
+            .field("session_id", &self.session_id)
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+#[derive(Deserialize, Serialize)]
 pub struct InjectResult {
     pub upstream_status: u16,
     pub body: String,
+}
+
+impl std::fmt::Debug for InjectResult {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InjectResult")
+            .field("upstream_status", &self.upstream_status)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 /// Response of `GET /v1/keys`.
@@ -569,6 +630,17 @@ pub struct AuditEvent {
     pub prev_hash_hex: String,
 }
 
+fn is_loopback_http(base: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base) else {
+        return false;
+    };
+    url.scheme() == "http"
+        && matches!(
+            url.host_str(),
+            Some("127.0.0.1" | "::1" | "[::1]" | "localhost")
+        )
+}
+
 fn b64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
@@ -598,5 +670,56 @@ mod tests {
             kid: "cp-2".into(),
         };
         assert!(other_alg.public_key_bytes().is_err());
+    }
+
+    #[test]
+    fn default_client_enforces_https_for_non_loopback_and_allows_loopback() {
+        assert!(!is_loopback_http("http://api.example.com"));
+        assert!(!is_loopback_http("https://api.example.com"));
+        assert!(is_loopback_http("http://127.0.0.1:8080"));
+        assert!(is_loopback_http("http://localhost:8080"));
+        assert!(is_loopback_http("http://[::1]:8080"));
+
+        // Non-loopback http builds an https_only client that refuses plain HTTP at request time.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let client = CredentialsClient::new("http://example.com");
+            let err = client.create_workspace().await.unwrap_err();
+            assert!(
+                matches!(err, ClientError::Transport),
+                "expected Transport error from https_only client on plain http, got {err:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn debug_redacts_workspace_session_and_inject_secrets() {
+        let ws = WorkspaceCreated {
+            id: Uuid::nil(),
+            credential: "cred-super-secret-ws-key".into(),
+        };
+        let ws_dbg = format!("{ws:?}");
+        assert!(!ws_dbg.contains("cred-super-secret-ws-key"));
+        assert!(ws_dbg.contains("<redacted>"));
+
+        let sess = SessionCreated {
+            session_id: Uuid::nil(),
+            token: "eyJhbGciOiJFZDI1NTE5In0.super-secret-jwt".into(),
+            expires_at: 12345,
+        };
+        let sess_dbg = format!("{sess:?}");
+        assert!(!sess_dbg.contains("super-secret-jwt"));
+        assert!(sess_dbg.contains("<redacted>"));
+
+        let inj = InjectResult {
+            upstream_status: 200,
+            body: "sensitive-body-bytes".into(),
+        };
+        let inj_dbg = format!("{inj:?}");
+        assert!(!inj_dbg.contains("sensitive-body-bytes"));
+        assert!(inj_dbg.contains("body_len"));
     }
 }

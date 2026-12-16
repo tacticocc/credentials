@@ -14,6 +14,7 @@ mod error;
 mod grant;
 mod intent;
 mod json;
+mod net;
 mod oauth;
 mod replay;
 #[cfg(test)]
@@ -30,14 +31,17 @@ pub use dotenv::{
 pub use error::InjectorError;
 pub use grant::{
     grant_from_inject_response, verify_grant, verify_grant_hybrid, GrantDelivery, HttpMethod,
-    ProxyPolicy, VerifiedGrant, GRANT_SIGNING_PREFIX, MAX_CLOCK_SKEW_SECS, MAX_GRANT_LIFETIME_SECS,
+    ProxyPolicy, SecretFormat, VerifiedGrant, GRANT_SIGNING_PREFIX, MAX_CLOCK_SKEW_SECS,
+    MAX_GRANT_LIFETIME_SECS,
 };
 pub use intent::{
     authorize_grant, parse_delivery_intent, AuthorizedGrant, ContentTypeRule, DeliveryIntent,
     ExpectedDelivery, ProxyIntent,
 };
+pub use net::is_public_ip;
 pub use oauth::{
-    renew_crd3_oauth_seat, renew_e2e_oauth_seat, OAuthBundle, OAuthTokenResponse,
-    OAuthTokenTransport, RenewedCrd3SeatVersion, RenewedSeatVersion, ReqwestOAuthTransport,
+    ensure_lease_remaining, renew_crd3_oauth_seat, renew_e2e_oauth_seat, OAuthBundle,
+    OAuthTokenResponse, OAuthTokenTransport, RenewedCrd3SeatVersion, RenewedSeatVersion,
+    ReqwestOAuthTransport, MIN_LEASE_REMAINING_SECS,
 };
 pub use replay::ReplayCache;

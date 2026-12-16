@@ -23,6 +23,7 @@ fn submission(sealed: &E2eSealed, ids: VersionIds) -> E2eSubmission {
         encapsulation: sealed.encapsulation.clone(),
         plaintext_len: sealed.plaintext_len,
         dek_wrap_alg: None,
+        secret_format: None,
     }
 }
 

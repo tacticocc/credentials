@@ -150,10 +150,10 @@ async fn a_new_version_does_not_replace_the_previous_ciphertext() {
         .unwrap();
     assert_eq!(second.secret_id, first.secret_id);
     assert_eq!(second.version, 2);
-    let latest = Store::latest_version(env.store.as_ref(), first.secret_id)
+    let latest = Store::latest_version(env.store.as_ref(), env.workspace, first.secret_id)
         .await
         .unwrap();
-    let rows = Store::versions_for_kek(env.store.as_ref(), latest.kek_id)
+    let rows = Store::versions_for_kek(env.store.as_ref(), env.workspace, latest.kek_id)
         .await
         .unwrap();
     let mut ours: Vec<_> = rows
