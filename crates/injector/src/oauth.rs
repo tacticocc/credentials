@@ -16,7 +16,7 @@ use credentials_crypto::{
     open_crd3, open_e2e, seal_crd3, seal_e2e, Crd3Sealed, E2eSealed, KemSuiteId, VersionIds,
     DEFAULT_MAX_SECRET_BYTES,
 };
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
 use url::{form_urlencoded, Url};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
@@ -24,9 +24,59 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::deliver::{CONNECT_TIMEOUT_SECS, TOTAL_TIMEOUT_SECS};
 use crate::grant::proxy_url;
 use crate::intent::public_hostname;
+use crate::net::PublicOnlyResolver;
 use crate::InjectorError;
 
 const MAX_OAUTH_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Minimum remaining lease seconds required before calling a provider's
+/// refresh endpoint (exceeds [`TOTAL_TIMEOUT_SECS`] so a renewal never burns
+/// a rotating refresh token on an about-to-expire lease).
+pub const MIN_LEASE_REMAINING_SECS: u64 = TOTAL_TIMEOUT_SECS + 5;
+
+#[derive(Deserialize)]
+struct WireOAuthBundle {
+    access_token: String,
+    refresh_token: String,
+    token_url: String,
+    client_id: String,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+impl Drop for WireOAuthBundle {
+    fn drop(&mut self) {
+        self.access_token.zeroize();
+        self.refresh_token.zeroize();
+    }
+}
+
+#[derive(Serialize)]
+struct WireOAuthBundleOut<'a> {
+    access_token: &'a str,
+    refresh_token: &'a str,
+    token_url: &'a str,
+    client_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct WireTokenResponse {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+}
+
+impl Drop for WireTokenResponse {
+    fn drop(&mut self) {
+        if let Some(tok) = &mut self.access_token {
+            tok.zeroize();
+        }
+        if let Some(tok) = &mut self.refresh_token {
+            tok.zeroize();
+        }
+    }
+}
 
 /// Decrypted OAuth token bundle stored inside an E2E BYOS seat secret.
 ///
@@ -43,50 +93,32 @@ pub struct OAuthBundle {
 impl OAuthBundle {
     /// Parse from JSON bytes inside a decrypted E2E secret.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, InjectorError> {
-        let value: Value =
+        let mut wire: WireOAuthBundle =
             serde_json::from_slice(bytes).map_err(|_| InjectorError::OAuthRenewal)?;
-        let access_token = value
-            .get("access_token")
-            .and_then(Value::as_str)
-            .ok_or(InjectorError::OAuthRenewal)?;
-        let refresh_token = value
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .ok_or(InjectorError::OAuthRenewal)?;
-        let token_url = value
-            .get("token_url")
-            .and_then(Value::as_str)
-            .ok_or(InjectorError::OAuthRenewal)?;
-        let client_id = value
-            .get("client_id")
-            .and_then(Value::as_str)
-            .ok_or(InjectorError::OAuthRenewal)?;
-        let scope = match value.get("scope") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        let scope = match wire.scope.take() {
+            None => None,
+            Some(s) if !s.is_empty() => Some(s),
             Some(_) => return Err(InjectorError::OAuthRenewal),
         };
         Ok(Self {
-            access_token: Zeroizing::new(access_token.to_owned()),
-            refresh_token: Zeroizing::new(refresh_token.to_owned()),
-            token_url: token_url.to_owned(),
-            client_id: client_id.to_owned(),
+            access_token: Zeroizing::new(std::mem::take(&mut wire.access_token)),
+            refresh_token: Zeroizing::new(std::mem::take(&mut wire.refresh_token)),
+            token_url: std::mem::take(&mut wire.token_url),
+            client_id: std::mem::take(&mut wire.client_id),
             scope,
         })
     }
 
-    /// Encode to JSON bytes in a zeroizing buffer ready for `seal_e2e`.
+    /// Encode to JSON bytes in a zeroizing buffer ready for `seal_e2e` / `seal_crd3`.
     pub fn to_json_bytes(&self) -> Result<Zeroizing<Vec<u8>>, InjectorError> {
-        let mut obj = json!({
-            "access_token": self.access_token.as_str(),
-            "refresh_token": self.refresh_token.as_str(),
-            "token_url": self.token_url,
-            "client_id": self.client_id,
-        });
-        if let Some(scope) = &self.scope {
-            obj["scope"] = json!(scope);
-        }
-        serde_json::to_vec(&obj)
+        let out = WireOAuthBundleOut {
+            access_token: self.access_token.as_str(),
+            refresh_token: self.refresh_token.as_str(),
+            token_url: &self.token_url,
+            client_id: &self.client_id,
+            scope: self.scope.as_deref(),
+        };
+        serde_json::to_vec(&out)
             .map(Zeroizing::new)
             .map_err(|_| InjectorError::OAuthRenewal)
     }
@@ -147,6 +179,7 @@ impl ReqwestOAuthTransport {
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .https_only(true)
+            .dns_resolver(PublicOnlyResolver)
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
             .timeout(Duration::from_secs(TOTAL_TIMEOUT_SECS))
             .build()
@@ -195,28 +228,27 @@ impl OAuthTokenTransport for ReqwestOAuthTransport {
             }
             body.extend_from_slice(&chunk);
         }
-        let parsed: Value = serde_json::from_slice(&body).map_err(|_| {
+        let mut parsed: WireTokenResponse = serde_json::from_slice(&body).map_err(|_| {
             body.zeroize();
             InjectorError::OAuthRenewal
         })?;
         body.zeroize();
         let access_token = parsed
-            .get("access_token")
-            .and_then(Value::as_str)
+            .access_token
+            .take()
             .filter(|s| !s.is_empty())
             .ok_or(InjectorError::OAuthRenewal)?;
         let expires_in = parsed
-            .get("expires_in")
-            .and_then(Value::as_u64)
+            .expires_in
             .filter(|&v| v > 0)
             .ok_or(InjectorError::OAuthRenewal)?;
         let refresh_token = parsed
-            .get("refresh_token")
-            .and_then(Value::as_str)
+            .refresh_token
+            .take()
             .filter(|s| !s.is_empty())
-            .map(|s| Zeroizing::new(s.to_owned()));
+            .map(Zeroizing::new);
         Ok(OAuthTokenResponse {
-            access_token: Zeroizing::new(access_token.to_owned()),
+            access_token: Zeroizing::new(access_token),
             refresh_token,
             expires_in,
         })
@@ -320,6 +352,44 @@ pub struct RenewedCrd3SeatVersion {
     pub workspace_key_id: Uuid,
     pub sealed: Crd3Sealed,
     pub token_expires_at: u64,
+}
+
+/// Verify that an acquired BYOS renewal lease has at least
+/// [`MIN_LEASE_REMAINING_SECS`] left before calling the upstream provider.
+pub fn ensure_lease_remaining(lease_until: u64, now_unix: u64) -> Result<(), InjectorError> {
+    if lease_until.saturating_sub(now_unix) < MIN_LEASE_REMAINING_SECS {
+        return Err(InjectorError::OAuthRenewal);
+    }
+    Ok(())
+}
+
+/// Same as [`renew_crd3_oauth_seat`], but checks [`ensure_lease_remaining`]
+/// before calling the upstream provider so a nearly expired lease never burns
+/// a rotating refresh token.
+#[allow(clippy::too_many_arguments)]
+pub async fn renew_crd3_oauth_seat_with_lease<T: OAuthTokenTransport>(
+    suite: KemSuiteId,
+    decapsulation_key: &[u8],
+    encapsulation_key: &[u8],
+    workspace_key_id: Uuid,
+    current_ids: VersionIds,
+    current_sealed: &Crd3Sealed,
+    transport: &T,
+    now_unix: u64,
+    lease_until: u64,
+) -> Result<RenewedCrd3SeatVersion, InjectorError> {
+    ensure_lease_remaining(lease_until, now_unix)?;
+    renew_crd3_oauth_seat(
+        suite,
+        decapsulation_key,
+        encapsulation_key,
+        workspace_key_id,
+        current_ids,
+        current_sealed,
+        transport,
+        now_unix,
+    )
+    .await
 }
 
 /// Open a sealed CRD3 OAuth seat bundle, exchange its refresh token with the

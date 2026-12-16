@@ -382,13 +382,13 @@ impl KemSuite for X25519MlKem768Hqc192Suite {
         let ek_ml = ml_kem::EncapsulationKey::<MlKem768>::new(&ml_key_arr)
             .map_err(|_| CryptoError::Hybrid)?;
         let (ct_ml, ss_ml) = ek_ml.encapsulate();
-        let ss_ml_bytes = arr32_from_slice(ss_ml.as_slice())?;
+        let ss_ml_bytes = Zeroizing::new(arr32_from_slice(ss_ml.as_slice())?);
 
         let ek_hqc =
             hqc192::EncapsulationKey::try_from(pk_hqc_bytes).map_err(|_| CryptoError::Hybrid)?;
-        let mut rng = rand::rng();
+        let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);
         let (ct_hqc, ss_hqc) = ek_hqc.encapsulate(&mut rng);
-        let ss_hqc_bytes = arr32_from_slice(ss_hqc.as_ref())?;
+        let ss_hqc_bytes = Zeroizing::new(arr32_from_slice(ss_hqc.as_ref())?);
 
         let combined = combine_x25519_mlkem768_hqc192(
             &ss_hqc_bytes,

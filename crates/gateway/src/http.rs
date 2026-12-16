@@ -140,6 +140,10 @@ fn routes() -> Router<AppState> {
             post(acquire_byos_renewal),
         )
         .route(
+            "/v1/byos/seats/{id}/renewal/release",
+            post(release_byos_renewal),
+        )
+        .route(
             "/v1/byos/seats/{id}/renewal/commit",
             post(commit_byos_renewal),
         )
@@ -170,24 +174,25 @@ struct KeyItem {
 /// Unauthenticated. The injector operator pins these keys to verify grants
 /// and audit checkpoints.
 async fn signing_keys(State(state): State<AppState>) -> Json<KeysResponse> {
-    let (kid, public_key) = state.gateway.signing_key();
+    let (_, public_key) = state.gateway.signing_key();
     let (_, grant_pq_pk, root_pq_pk) = state.gateway.hybrid_signing_keys();
+    let (legacy_kid, grant_pq_kid, root_pq_kid) = state.gateway.signing_kids();
     Json(KeysResponse {
         keys: vec![
             KeyItem {
-                kid: kid.to_owned(),
+                kid: legacy_kid.to_owned(),
                 alg: "EdDSA",
                 purpose: "legacy_grant_and_token",
                 public_key: b64std_encode(&public_key),
             },
             KeyItem {
-                kid: kid.to_owned(),
+                kid: grant_pq_kid.to_owned(),
                 alg: credentials_crypto::SigSuiteId::Ed25519MlDsa65.as_str(),
                 purpose: "grant_and_session",
                 public_key: b64std_encode(grant_pq_pk),
             },
             KeyItem {
-                kid: kid.to_owned(),
+                kid: root_pq_kid.to_owned(),
                 alg: credentials_crypto::SigSuiteId::Ed25519SlhDsaShake128f.as_str(),
                 purpose: "audit_checkpoint_and_root",
                 public_key: b64std_encode(root_pq_pk),
@@ -226,7 +231,10 @@ async fn create_workspace(
     headers: HeaderMap,
 ) -> Result<Json<WorkspaceResponse>, ApiError> {
     if let Some(expected) = &state.operator_token {
-        let presented = bearer(&headers).unwrap_or("");
+        if expected.is_empty() {
+            return Err(ApiError::Unauthenticated);
+        }
+        let presented = bearer(&headers)?;
         let presented_hash = sha256(presented.as_bytes());
         let expected_hash = sha256(expected.as_bytes());
         if !bool::from(subtle::ConstantTimeEq::ct_eq(
@@ -861,6 +869,7 @@ struct ByosSeatItem {
     plan: String,
     account_hint: String,
     secret_name: String,
+    secret_format: String,
     priority: u32,
     enabled: bool,
     status: &'static str,
@@ -881,6 +890,7 @@ fn seat_item(row: ByosSeatRow, now: u64) -> ByosSeatItem {
         plan: row.plan,
         account_hint: row.account_hint,
         secret_name: row.secret_name,
+        secret_format: row.secret_format,
         priority: row.priority,
         enabled: row.enabled,
         status,
@@ -915,6 +925,8 @@ struct CreateByosSeatBody {
     account_hint: String,
     secret_name: String,
     #[serde(default)]
+    secret_format: Option<String>,
+    #[serde(default)]
     priority: u32,
     #[serde(default = "yes")]
     enabled: bool,
@@ -937,6 +949,7 @@ async fn create_byos_seat(
                 plan: body.plan,
                 account_hint: body.account_hint,
                 secret_name: body.secret_name,
+                secret_format: body.secret_format,
                 priority: body.priority,
                 enabled: body.enabled,
                 token_expires_at: body.token_expires_at,
@@ -1048,6 +1061,22 @@ struct AcquireRenewalResponse {
     lease_owner: String,
     lease_until: u64,
     secret_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_version: Option<RenewalCurrentVersion>,
+}
+
+#[derive(Serialize)]
+struct RenewalCurrentVersion {
+    secret_id: Uuid,
+    version_id: Uuid,
+    workspace_key_id: Option<Uuid>,
+    dek_wrap_alg: String,
+    payload_nonce: String,
+    payload_ciphertext: String,
+    dek_wrap_nonce: String,
+    dek_wrapped: String,
+    e2e_encapsulation: String,
+    plaintext_len: usize,
 }
 
 async fn acquire_byos_renewal(
@@ -1056,17 +1085,56 @@ async fn acquire_byos_renewal(
     axum::extract::Path(id): axum::extract::Path<Uuid>,
     Json(body): Json<AcquireRenewalBody>,
 ) -> Result<Json<AcquireRenewalResponse>, ApiError> {
+    let credential = bearer(&headers)?;
     let row = state
         .gateway
-        .acquire_byos_renewal_lease(bearer(&headers)?, id, &body.owner, body.lease_secs)
+        .acquire_byos_renewal_lease(credential, id, &body.owner, body.lease_secs)
         .await?;
+    let current_version = state
+        .gateway
+        .latest_byos_e2e_version(credential, id)
+        .await?
+        .and_then(|v| {
+            let enc = v.e2e_encapsulation?;
+            Some(RenewalCurrentVersion {
+                secret_id: v.secret_id,
+                version_id: v.id,
+                workspace_key_id: v.workspace_key_id,
+                dek_wrap_alg: v.sealed.dek_wrap_alg,
+                payload_nonce: b64std_encode(&v.sealed.payload_nonce),
+                payload_ciphertext: b64std_encode(&v.sealed.payload_ciphertext),
+                dek_wrap_nonce: b64std_encode(&v.sealed.dek_wrap_nonce),
+                dek_wrapped: b64std_encode(&v.sealed.dek_wrapped),
+                e2e_encapsulation: b64std_encode(&enc),
+                plaintext_len: v.sealed.plaintext_len,
+            })
+        });
     Ok(Json(AcquireRenewalResponse {
         seat_id: row.id,
         fence: row.renewal_fence,
         lease_owner: row.renewal_lease_owner.unwrap_or_default(),
         lease_until: row.renewal_lease_until.unwrap_or(0),
         secret_name: row.secret_name,
+        current_version,
     }))
+}
+
+#[derive(Deserialize)]
+struct ReleaseRenewalBody {
+    fence: u64,
+}
+
+async fn release_byos_renewal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    Json(body): Json<ReleaseRenewalBody>,
+) -> Result<Json<ByosSeatItem>, ApiError> {
+    let row = state
+        .gateway
+        .release_byos_renewal_lease(bearer(&headers)?, id, body.fence)
+        .await?;
+    Ok(Json(seat_item(row, state.gateway.now_unix())))
 }
 
 #[derive(Deserialize)]

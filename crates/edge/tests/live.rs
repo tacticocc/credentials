@@ -35,6 +35,10 @@ fn localstack_kms_round_trip() {
     let blob = kms.encrypt(&key, b"kms-canary", &context).expect("encrypt");
     let plain = kms.decrypt(&key, &blob, &context).expect("decrypt");
     assert_eq!(plain.as_slice(), b"kms-canary");
+    assert!(matches!(
+        kms.root_key_state(&key),
+        Ok(credentials_crypto::RootKeyState::Active)
+    ));
 }
 
 #[test]
@@ -76,6 +80,12 @@ fn vault_transit_and_kv_round_trip() {
         .expect("encrypt");
     let plain = transit.decrypt(&key, &blob, &context).expect("decrypt");
     assert_eq!(plain.as_slice(), b"vault-canary");
+    let wrong_context = KekContext {
+        workspace_id: workspace,
+        kek_id: Uuid::now_v7(),
+        kek_version: 2,
+    };
+    assert!(transit.decrypt(&key, &blob, &wrong_context).is_err());
     write_kv(&endpoint);
     let rows = read_vault_kv(&endpoint, "root", "secret", "imports").expect("kv");
     assert_eq!(rows[0].name, "OPENAI_API_KEY");

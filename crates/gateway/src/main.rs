@@ -79,7 +79,7 @@ async fn main() {
             std::process::exit(1);
         });
     let operator_token = std::env::var("CREDENTIALS_OPERATOR_TOKEN").ok();
-    if !addr.ip().is_loopback() {
+    if requires_operator_token(policy.allow_dev, addr, operator_token.as_deref()) {
         if let Err(err) = check_operator_token(operator_token.as_deref()) {
             eprintln!("{err}");
             std::process::exit(1);
@@ -276,6 +276,13 @@ fn public_origin(raw: &str, allow_http: bool) -> Result<String, String> {
 }
 
 /// A non-loopback listener needs a real operator token.
+/// Production listeners (even on loopback behind a reverse proxy), any
+/// non-loopback listener, or any listener where `CREDENTIALS_OPERATOR_TOKEN`
+/// is explicitly configured must validate the operator token.
+fn requires_operator_token(allow_dev: bool, addr: SocketAddr, configured: Option<&str>) -> bool {
+    !allow_dev || !addr.ip().is_loopback() || configured.is_some()
+}
+
 fn check_operator_token(token: Option<&str>) -> Result<(), &'static str> {
     match token {
         None => Err("CREDENTIALS_OPERATOR_TOKEN is required when the listener is not loopback"),
@@ -609,5 +616,20 @@ mod tests {
         assert_eq!(tls_paths(None, None, true, false), Ok(None));
         assert!(tls_paths(None, None, true, true).is_err());
         assert!(tls_paths(Some("cert.pem".into()), None, true, false).is_err());
+    }
+
+    #[test]
+    fn operator_token_fails_closed_in_production_and_when_explicitly_set() {
+        let loopback: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let non_loopback: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        // Production always requires operator token even on loopback (behind reverse proxy).
+        assert!(requires_operator_token(false, loopback, None));
+        assert!(requires_operator_token(false, non_loopback, None));
+        // Explicitly setting CREDENTIALS_OPERATOR_TOKEN (even empty) requires validation.
+        assert!(requires_operator_token(true, loopback, Some("")));
+        assert!(requires_operator_token(true, loopback, Some("short")));
+        // Only dev loopback with unset token skips operator token.
+        assert!(!requires_operator_token(true, loopback, None));
+        assert!(requires_operator_token(true, non_loopback, None));
     }
 }

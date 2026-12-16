@@ -81,7 +81,7 @@ impl RootKeyProvider for VaultTransit {
         Self::block(async move {
             http.post(url)
                 .header("X-Vault-Token", token)
-                .json(&serde_json::json!({"type": "aes256-gcm96"}))
+                .json(&serde_json::json!({"type": "aes256-gcm96", "derived": true}))
                 .send()
                 .await
                 .map_err(|_| CryptoError::Io)?
@@ -95,19 +95,27 @@ impl RootKeyProvider for VaultTransit {
         &self,
         key_ref: &str,
         plaintext: &[u8],
-        _context: &KekContext,
+        context: &KekContext,
     ) -> Result<Vec<u8>, CryptoError> {
         let url = self.url("encrypt", key_ref)?;
-        let body = serde_json::json!({
-            "plaintext": base64::engine::general_purpose::STANDARD.encode(plaintext)
-        });
+        let encoded_plain =
+            Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(plaintext));
+        let context_b64 = kek_context_b64(context);
+        let payload = Zeroizing::new(
+            serde_json::to_vec(&serde_json::json!({
+                "plaintext": encoded_plain.as_str(),
+                "context": context_b64,
+            }))
+            .map_err(|_| CryptoError::CorruptStore)?,
+        );
         let token = self.token.as_str();
         let http = self.client()?;
         let text = Self::block(async move {
             let value: serde_json::Value = http
                 .post(url)
                 .header("X-Vault-Token", token)
-                .json(&body)
+                .header("Content-Type", "application/json")
+                .body(payload.to_vec())
                 .send()
                 .await
                 .map_err(|_| CryptoError::Io)?
@@ -129,32 +137,44 @@ impl RootKeyProvider for VaultTransit {
         &self,
         key_ref: &str,
         blob: &[u8],
-        _context: &KekContext,
+        context: &KekContext,
     ) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
         let ciphertext = std::str::from_utf8(blob).map_err(|_| CryptoError::CorruptStore)?;
         let url = self.url("decrypt", key_ref)?;
-        let body = serde_json::json!({"ciphertext": ciphertext});
+        let context_b64 = kek_context_b64(context);
+        let body = serde_json::json!({
+            "ciphertext": ciphertext,
+            "context": context_b64,
+        });
         let token = self.token.as_str();
         let http = self.client()?;
         let plain = Self::block(async move {
-            let value: serde_json::Value = http
-                .post(url)
-                .header("X-Vault-Token", token)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|_| CryptoError::Io)?
-                .error_for_status()
-                .map_err(|_| CryptoError::RootKeyUnavailable)?
-                .json()
-                .await
-                .map_err(|_| CryptoError::CorruptStore)?;
-            let encoded = value
-                .pointer("/data/plaintext")
-                .and_then(|v| v.as_str())
-                .ok_or(CryptoError::CorruptStore)?;
+            let mut raw = Zeroizing::new(
+                http.post(url)
+                    .header("X-Vault-Token", token)
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|_| CryptoError::Io)?
+                    .error_for_status()
+                    .map_err(|_| CryptoError::RootKeyUnavailable)?
+                    .bytes()
+                    .await
+                    .map_err(|_| CryptoError::CorruptStore)?
+                    .to_vec(),
+            );
+            let value: serde_json::Value =
+                serde_json::from_slice(&raw).map_err(|_| CryptoError::CorruptStore)?;
+            raw.clear();
+            let encoded = Zeroizing::new(
+                value
+                    .pointer("/data/plaintext")
+                    .and_then(|v| v.as_str())
+                    .ok_or(CryptoError::CorruptStore)?
+                    .to_owned(),
+            );
             base64::engine::general_purpose::STANDARD
-                .decode(encoded)
+                .decode(encoded.as_str())
                 .map_err(|_| CryptoError::CorruptStore)
         })?;
         Ok(zeroize::Zeroizing::new(plain))
@@ -172,11 +192,37 @@ impl RootKeyProvider for VaultTransit {
         Err(CryptoError::RootKeyUnavailable)
     }
 
-    fn root_key_state(&self, _key_ref: &str) -> Result<RootKeyState, CryptoError> {
-        Ok(RootKeyState::Active)
+    fn root_key_state(&self, key_ref: &str) -> Result<RootKeyState, CryptoError> {
+        let url = self.url("keys", key_ref)?;
+        let token = self.token.as_str();
+        let http = self.client()?;
+        Self::block(async move {
+            let response = http
+                .get(url)
+                .header("X-Vault-Token", token)
+                .send()
+                .await
+                .map_err(|_| CryptoError::Io)?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(RootKeyState::Destroyed);
+            }
+            if response.status().is_success() {
+                return Ok(RootKeyState::Active);
+            }
+            Err(CryptoError::RootKeyUnavailable)
+        })
     }
 
     fn destroy_if_due(&self, _key_ref: &str, _now_unix: u64) -> Result<bool, CryptoError> {
-        Ok(false)
+        Err(CryptoError::RootKeyUnavailable)
     }
+}
+
+fn kek_context_b64(context: &KekContext) -> String {
+    let mut raw = Vec::with_capacity(20 + 16 + 16 + 4);
+    raw.extend_from_slice(b"credentials.kek.v1\0");
+    raw.extend_from_slice(context.workspace_id.as_bytes());
+    raw.extend_from_slice(context.kek_id.as_bytes());
+    raw.extend_from_slice(&context.kek_version.to_be_bytes());
+    base64::engine::general_purpose::STANDARD.encode(&raw)
 }

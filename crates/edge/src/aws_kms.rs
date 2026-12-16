@@ -74,7 +74,8 @@ impl AwsKms {
         if !crate::net::is_secure_url(url) {
             return Err(CryptoError::RootKeyUnavailable);
         }
-        let payload = serde_json::to_vec(&body).map_err(|_| CryptoError::CorruptStore)?;
+        let payload =
+            Zeroizing::new(serde_json::to_vec(&body).map_err(|_| CryptoError::CorruptStore)?);
         let token = self.session_token.as_ref().map(|token| token.as_str());
         let http = self.http.clone().ok_or(CryptoError::Io)?;
         std::thread::scope(|scope| {
@@ -107,15 +108,20 @@ impl AwsKms {
                             if let Some(token) = token {
                                 request = request.header("X-Amz-Security-Token", token);
                             }
-                            request
-                                .body(payload)
-                                .send()
-                                .await
-                                .map_err(|_| CryptoError::Io)?
-                                .error_for_status()
-                                .map_err(|_| CryptoError::RootKeyUnavailable)?
-                                .json()
-                                .await
+                            let response_bytes = Zeroizing::new(
+                                request
+                                    .body(payload.to_vec())
+                                    .send()
+                                    .await
+                                    .map_err(|_| CryptoError::Io)?
+                                    .error_for_status()
+                                    .map_err(|_| CryptoError::RootKeyUnavailable)?
+                                    .bytes()
+                                    .await
+                                    .map_err(|_| CryptoError::CorruptStore)?
+                                    .to_vec(),
+                            );
+                            serde_json::from_slice(&response_bytes)
                                 .map_err(|_| CryptoError::CorruptStore)
                         })
                 })
@@ -202,12 +208,35 @@ impl RootKeyProvider for AwsKms {
         Ok(())
     }
 
-    fn root_key_state(&self, _key_ref: &str) -> Result<RootKeyState, CryptoError> {
-        Ok(RootKeyState::Active)
+    fn root_key_state(&self, key_ref: &str) -> Result<RootKeyState, CryptoError> {
+        let value = self.call("DescribeKey", serde_json::json!({"KeyId": key_ref}))?;
+        let state = value
+            .pointer("/KeyMetadata/KeyState")
+            .and_then(|v| v.as_str())
+            .ok_or(CryptoError::CorruptStore)?;
+        match state {
+            "Enabled" => Ok(RootKeyState::Active),
+            "PendingDeletion" => {
+                let deletion_date = value
+                    .pointer("/KeyMetadata/DeletionDate")
+                    .and_then(|v| v.as_f64().map(|f| f.max(0.0) as u64).or_else(|| v.as_u64()))
+                    .unwrap_or(0);
+                Ok(RootKeyState::Pending {
+                    not_before_unix: deletion_date,
+                })
+            }
+            "Disabled" | "PendingReplicaDeletion" | "Unavailable" => {
+                Err(CryptoError::RootKeyUnavailable)
+            }
+            _ => Err(CryptoError::CorruptStore),
+        }
     }
 
-    fn destroy_if_due(&self, _key_ref: &str, _now_unix: u64) -> Result<bool, CryptoError> {
-        Ok(false)
+    fn destroy_if_due(&self, key_ref: &str, _now_unix: u64) -> Result<bool, CryptoError> {
+        match self.root_key_state(key_ref)? {
+            RootKeyState::Destroyed => Ok(true),
+            RootKeyState::Active | RootKeyState::Pending { .. } => Ok(false),
+        }
     }
 }
 

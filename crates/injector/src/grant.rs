@@ -92,6 +92,39 @@ pub struct ProxyPolicy {
     pub header_format: String,
 }
 
+/// Format of the plaintext inside a sealed E2E secret.
+///
+/// Bound into both the signed release grant and customer [`crate::DeliveryIntent`]
+/// so a compromised control plane cannot downgrade an `oauth_bundle_v1` seat
+/// into `raw` delivery and leak its long-lived `refresh_token` upstream.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SecretFormat {
+    /// Raw secret bytes (for example an API key).
+    #[default]
+    Raw,
+    /// JSON-encoded [`crate::OAuthBundle`]; only `access_token` may be injected
+    /// into outbound headers/env, and both `access_token` and `refresh_token`
+    /// are scrubbed by response reflection checks.
+    OAuthBundleV1,
+}
+
+impl SecretFormat {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "raw" => Some(Self::Raw),
+            "oauth_bundle_v1" => Some(Self::OAuthBundleV1),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::OAuthBundleV1 => "oauth_bundle_v1",
+        }
+    }
+}
+
 /// The delivery a grant authorises.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GrantDelivery {
@@ -119,6 +152,7 @@ pub struct VerifiedGrant {
     iat: u64,
     exp: u64,
     dek_wrap_alg: String,
+    secret_format: SecretFormat,
     delivery: GrantDelivery,
     sealed: E2eSealed,
 }
@@ -166,6 +200,10 @@ impl VerifiedGrant {
 
     pub fn dek_wrap_alg(&self) -> &str {
         &self.dek_wrap_alg
+    }
+
+    pub fn secret_format(&self) -> SecretFormat {
+        self.secret_format
     }
 
     /// Decrypt the payload. Callers outside this crate use [`crate::deliver`].
@@ -331,6 +369,17 @@ fn verify_grant_claims(
         }
     }
 
+    let secret_format = match auth.get("secret_format") {
+        None => SecretFormat::Raw,
+        Some(Value::String(text)) => SecretFormat::parse(text).ok_or(InjectorError::Policy)?,
+        Some(_) => return Err(InjectorError::Grant),
+    };
+    if let Some(outer_fmt) = outer.get("secret_format") {
+        if outer_fmt.as_str() != Some(secret_format.as_str()) {
+            return Err(InjectorError::Policy);
+        }
+    }
+
     let payload_ciphertext = b64_field(outer, "payload_ciphertext")?;
     let expected_hash = str_field(&auth, "ciphertext_sha256")?;
     if !is_sha256_hex(expected_hash) || sha256_hex(&payload_ciphertext) != expected_hash {
@@ -371,6 +420,7 @@ fn verify_grant_claims(
         iat,
         exp,
         dek_wrap_alg,
+        secret_format,
         delivery,
         sealed,
     })

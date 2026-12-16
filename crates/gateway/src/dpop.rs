@@ -4,15 +4,18 @@
 //! uses `ed25519-dalek`. The thumbprint is RFC 7638 over the OKP JWK members
 //! in lexicographic order.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use crate::b64::{b64url_decode, b64url_encode};
 use crate::ApiError;
 
 const PROOF_WINDOW_SECS: u64 = 60;
 const LEEWAY_SECS: u64 = 30;
+const MAX_DPOP_JTI_LEN: usize = 128;
 
 #[derive(Clone, Debug)]
 pub struct DpopMaterial {
@@ -28,8 +31,9 @@ pub struct DpopKey {
 
 impl DpopKey {
     pub fn generate() -> Result<Self, ApiError> {
-        let mut seed = [0u8; 32];
-        credentials_crypto::random_bytes(&mut seed).map_err(|_| ApiError::KmsUnavailable)?;
+        let mut seed = Zeroizing::new([0u8; 32]);
+        credentials_crypto::random_bytes(seed.as_mut_slice())
+            .map_err(|_| ApiError::KmsUnavailable)?;
         let signing = SigningKey::from_bytes(&seed);
         let x_b64 = b64url_encode(&signing.verifying_key().to_bytes());
         let jkt = thumbprint(&x_b64);
@@ -99,6 +103,9 @@ pub fn verify_dpop(
     }
     let verifying =
         VerifyingKey::from_bytes(&decode_public(x_b64)?).map_err(|_| ApiError::Unauthenticated)?;
+    if verifying.is_weak() {
+        return Err(ApiError::Unauthenticated);
+    }
     let signing_input = format!("{header_b64}.{payload_b64}");
     let sig_bytes = b64url_decode(sig_b64)?;
     let sig_array: [u8; 64] = sig_bytes
@@ -106,15 +113,18 @@ pub fn verify_dpop(
         .try_into()
         .map_err(|_| ApiError::Unauthenticated)?;
     verifying
-        .verify(signing_input.as_bytes(), &Signature::from_bytes(&sig_array))
+        .verify_strict(signing_input.as_bytes(), &Signature::from_bytes(&sig_array))
         .map_err(|_| ApiError::Unauthenticated)?;
 
     let body: DpopBody = serde_json::from_slice(&b64url_decode(payload_b64)?)
         .map_err(|_| ApiError::Unauthenticated)?;
-    if body.htm != htm || body.htu != htu || body.ath != access_token_hash(access_token) {
+    let expected_ath = access_token_hash(access_token);
+    let ath_ok = body.ath.len() == expected_ath.len()
+        && bool::from(body.ath.as_bytes().ct_eq(expected_ath.as_bytes()));
+    if body.htm != htm || body.htu != htu || !ath_ok {
         return Err(ApiError::Unauthenticated);
     }
-    if body.jti.is_empty() {
+    if body.jti.is_empty() || body.jti.len() > MAX_DPOP_JTI_LEN {
         return Err(ApiError::Unauthenticated);
     }
     let earliest = now.saturating_sub(PROOF_WINDOW_SECS + LEEWAY_SECS);
@@ -218,5 +228,43 @@ mod tests {
             1_000
         )
         .is_err());
+    }
+
+    #[test]
+    fn verify_dpop_rejects_weak_key_and_oversized_jti() {
+        let key = DpopKey::generate().unwrap();
+        let token = "access-token-value";
+        let htu = "https://gw.example/v1/inject";
+
+        // Oversized jti (> 128 bytes) rejected.
+        let long_jti = "x".repeat(129);
+        let long_proof = key.proof("POST", htu, token, 1_000, &long_jti);
+        assert!(verify_dpop(&long_proof, token, "POST", htu, 1_000).is_err());
+
+        // Exact 128-byte jti accepted.
+        let ok_jti = "x".repeat(128);
+        let ok_proof = key.proof("POST", htu, token, 1_000, &ok_jti);
+        assert!(verify_dpop(&ok_proof, token, "POST", htu, 1_000).is_ok());
+
+        // Weak/identity Ed25519 key in DPoP header rejected even with a crafted signature.
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let header = serde_json::json!({
+            "typ": "dpop+jwt",
+            "alg": "EdDSA",
+            "jwk": { "kty": "OKP", "crv": "Ed25519", "x": b64url_encode(&identity) },
+        });
+        let body = serde_json::json!({
+            "htm": "POST",
+            "htu": htu,
+            "iat": 1_000u64,
+            "ath": b64url_encode(&Sha256::digest(token.as_bytes())),
+            "jti": "weak-key-jti",
+        });
+        let h = b64url_encode(&serde_json::to_vec(&header).unwrap());
+        let b = b64url_encode(&serde_json::to_vec(&body).unwrap());
+        let forged_sig = b64url_encode(&[0u8; 64]);
+        let weak_proof = format!("{h}.{b}.{forged_sig}");
+        assert!(verify_dpop(&weak_proof, token, "POST", htu, 1_000).is_err());
     }
 }

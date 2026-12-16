@@ -18,6 +18,8 @@ use axum::Json;
 use credentials_edge::{finish_browser_login, start_browser_login, OidcClient};
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
 use crate::http::AppState;
@@ -32,10 +34,19 @@ pub const MAX_PENDING: usize = 10_000;
 pub const MAX_SESSIONS: usize = 100_000;
 /// Most identity-provider round trips in flight.
 pub const MAX_IDP_CALLS: usize = 16;
+/// Rate limit window for unauthenticated `GET /v1/login`.
+pub const LOGIN_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum `GET /v1/login` starts accepted per [`LOGIN_RATE_WINDOW`].
+pub const MAX_LOGIN_STARTS_PER_WINDOW: usize = 30;
 
 struct Expiring {
     value: String,
     expires: Instant,
+}
+
+struct RateWindow {
+    window_start: Instant,
+    count: usize,
 }
 
 pub struct LoginHub {
@@ -44,6 +55,7 @@ pub struct LoginHub {
     pending: Mutex<HashMap<String, Expiring>>,
     sessions: Mutex<HashMap<String, Expiring>>,
     idp_calls: Semaphore,
+    rate: Mutex<RateWindow>,
 }
 
 /// A poisoned lock still holds a usable map, so recover it instead of panicking.
@@ -124,7 +136,27 @@ impl LoginHub {
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             idp_calls: Semaphore::new(MAX_IDP_CALLS),
+            rate: Mutex::new(RateWindow {
+                window_start: Instant::now(),
+                count: 0,
+            }),
         }
+    }
+
+    fn allow_login_start(&self, now: Instant) -> bool {
+        let mut window = self
+            .rate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if now.duration_since(window.window_start) >= LOGIN_RATE_WINDOW {
+            window.window_start = now;
+            window.count = 0;
+        }
+        if window.count >= MAX_LOGIN_STARTS_PER_WINDOW {
+            return false;
+        }
+        window.count += 1;
+        true
     }
 }
 
@@ -132,6 +164,9 @@ pub async fn begin(State(state): State<AppState>) -> Response {
     let Some(login) = &state.login else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if !login.allow_login_start(Instant::now()) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
     // Refuse before calling the identity provider when the table is full.
     {
         let mut pending = locked(&login.pending);
@@ -186,8 +221,12 @@ pub async fn callback(
     let Some(login) = &state.login else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let cookie_state = cookie(&headers, "credentials_login");
-    if cookie_state.as_deref() != Some(query.state.as_str()) {
+    let Some(cookie_state) = cookie(&headers, "credentials_login") else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let cookie_digest = Sha256::digest(cookie_state.as_bytes());
+    let query_digest = Sha256::digest(query.state.as_bytes());
+    if !bool::from(cookie_digest.as_slice().ct_eq(query_digest.as_slice())) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let verifier = take_live(&mut locked(&login.pending), &query.state, Instant::now());
@@ -251,7 +290,17 @@ pub async fn session(State(state): State<AppState>, headers: HeaderMap) -> Respo
 
 pub async fn dashboard() -> impl IntoResponse {
     (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+            ),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
         include_str!("../../../dashboard/index.html"),
     )
 }

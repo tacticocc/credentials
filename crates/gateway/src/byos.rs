@@ -13,11 +13,23 @@ use crate::ApiError;
 pub const LOCAL_ONLY_PROVIDERS: &[&str] =
     &["antigravity", "agy", "google-antigravity", "acp", "local"];
 
+pub const RENEWAL_LEASE_MIN_SECS: u64 = 45;
 pub const RENEWAL_LEASE_DEFAULT_SECS: u64 = 60;
 pub const RENEWAL_LEASE_MAX_SECS: u64 = 300;
 pub const RENEWAL_RECOMMEND_LEAD_SECS: u64 = 300;
 pub const DEFAULT_RATE_LIMIT_COOLDOWN_SECS: u64 = 60;
+pub const AGENT_MAX_COOLDOWN_SECS: u64 = 300;
 pub const MAX_COOLDOWN_SECS: u64 = 86_400;
+
+pub const SECRET_FORMAT_RAW: &str = "raw";
+pub const SECRET_FORMAT_OAUTH_BUNDLE_V1: &str = "oauth_bundle_v1";
+
+pub fn validate_secret_format(raw: &str) -> Result<String, ApiError> {
+    match raw {
+        SECRET_FORMAT_RAW | SECRET_FORMAT_OAUTH_BUNDLE_V1 => Ok(raw.to_owned()),
+        _ => Err(ApiError::BadRequest),
+    }
+}
 
 /// Normalize and validate a cloud BYOS provider identifier.
 ///

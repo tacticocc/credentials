@@ -31,8 +31,21 @@ pub fn hybrid_config(require_hybrid: bool) -> ClientConfig {
 pub fn hybrid_http(require_hybrid: bool) -> reqwest::Client {
     reqwest::Client::builder()
         .use_preconfigured_tls(hybrid_config(require_hybrid))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .expect("http client")
+}
+
+/// HTTPS-only TLS 1.3 client with no redirects and no environment proxy.
+pub fn hybrid_http_https_only(require_hybrid: bool) -> reqwest::Client {
+    reqwest::Client::builder()
+        .use_preconfigured_tls(hybrid_config(require_hybrid))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .https_only(true)
+        .build()
+        .expect("https client")
 }
 
 #[cfg(test)]

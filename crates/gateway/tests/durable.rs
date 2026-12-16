@@ -63,6 +63,7 @@ async fn round_trip(database_url: &str, dir: &std::path::Path) {
                 plan: "chatgpt_pro".into(),
                 account_hint: "durable@tactico.dev".into(),
                 secret_name: "prod/openai/api_key".into(),
+                secret_format: None,
                 priority: 0,
                 enabled: true,
                 token_expires_at: Some(clock.unix_secs() + 3600),

@@ -157,6 +157,7 @@ pub struct SecretRow {
     pub workspace_id: Uuid,
     pub name: String,
     pub status: String,
+    pub secret_format: String,
     pub policy: DeliveryPolicy,
 }
 
@@ -170,6 +171,7 @@ pub struct VersionRow {
     pub kek_id: Uuid,
     pub wrap_mode: WrapMode,
     pub e2e_encapsulation: Option<Vec<u8>>,
+    pub workspace_key_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug)]
@@ -211,6 +213,7 @@ pub struct ByosSeatRow {
     pub plan: String,
     pub account_hint: String,
     pub secret_name: String,
+    pub secret_format: String,
     pub priority: u32,
     pub enabled: bool,
     pub cooldown_until: Option<u64>,
@@ -281,7 +284,8 @@ pub trait Store: Send + Sync {
         version: VersionRow,
         audit: AuditDraft,
     ) -> Result<(), ApiError>;
-    async fn insert_version(&self, version: VersionRow, audit: AuditDraft) -> Result<(), ApiError>;
+    async fn insert_version(&self, version: VersionRow, audit: AuditDraft)
+        -> Result<u32, ApiError>;
     async fn secret_by_name(&self, workspace_id: Uuid, name: &str) -> Result<SecretRow, ApiError>;
     async fn latest_version(&self, secret_id: Uuid) -> Result<VersionRow, ApiError>;
     async fn versions_for_kek(&self, kek_id: Uuid) -> Result<Vec<VersionRow>, ApiError>;
@@ -423,6 +427,14 @@ pub trait Store: Send + Sync {
         lease_until: u64,
         audit: AuditDraft,
     ) -> Result<ByosSeatRow, ApiError>;
+    async fn release_byos_renewal_lease(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        fence: u64,
+        now: u64,
+        audit: AuditDraft,
+    ) -> Result<ByosSeatRow, ApiError>;
     #[allow(clippy::too_many_arguments)]
     async fn commit_byos_renewal(
         &self,
@@ -442,6 +454,7 @@ pub struct WorkspaceKeyRow {
     pub workspace_id: Uuid,
     pub encapsulation_key: Vec<u8>,
     pub kem_suite: String,
+    pub active: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -736,16 +749,32 @@ impl Store for MemoryStore {
         })
     }
 
-    async fn insert_version(&self, version: VersionRow, audit: AuditDraft) -> Result<(), ApiError> {
+    async fn insert_version(
+        &self,
+        mut version: VersionRow,
+        audit: AuditDraft,
+    ) -> Result<u32, ApiError> {
         ensure_stored(&version)?;
+        let mut assigned = 0u32;
         self.write_checked(|state| {
             if !state.secrets.contains_key(&version.secret_id) {
                 return Err(ApiError::NotFound);
             }
+            let max_v = state
+                .versions
+                .values()
+                .filter(|v| v.secret_id == version.secret_id)
+                .map(|v| v.version)
+                .max()
+                .unwrap_or(0);
+            let next_v = max_v.checked_add(1).ok_or(ApiError::BadRequest)?;
+            version.version = next_v;
+            assigned = next_v;
             append_locked(state, audit, self.fail_appends.load(Ordering::Relaxed))?;
             state.versions.insert(version.id, version);
             Ok(())
-        })
+        })?;
+        Ok(assigned)
     }
 
     async fn secret_by_name(&self, workspace_id: Uuid, name: &str) -> Result<SecretRow, ApiError> {
@@ -771,7 +800,7 @@ impl Store for MemoryStore {
         Ok(lock(&self.inner)
             .versions
             .values()
-            .filter(|version| version.kek_id == kek_id)
+            .filter(|version| version.kek_id == kek_id && version.wrap_mode == WrapMode::Gateway)
             .cloned()
             .collect())
     }
@@ -1007,8 +1036,9 @@ impl Store for MemoryStore {
             .collect())
     }
 
-    async fn insert_workspace_key(&self, row: WorkspaceKeyRow) -> Result<(), ApiError> {
+    async fn insert_workspace_key(&self, mut row: WorkspaceKeyRow) -> Result<(), ApiError> {
         ensure_workspace_key(&row)?;
+        row.active = true;
         self.write_checked(|state| {
             if !state.workspaces.contains_key(&row.workspace_id) {
                 return Err(ApiError::NotFound);
@@ -1016,7 +1046,7 @@ impl Store for MemoryStore {
             if state
                 .workspace_keys
                 .values()
-                .any(|key| key.workspace_id == row.workspace_id)
+                .any(|key| key.workspace_id == row.workspace_id && key.active)
             {
                 return Err(ApiError::BadRequest);
             }
@@ -1032,19 +1062,22 @@ impl Store for MemoryStore {
 
     async fn rotate_workspace_key(
         &self,
-        row: WorkspaceKeyRow,
+        mut row: WorkspaceKeyRow,
         audit: AuditDraft,
     ) -> Result<(), ApiError> {
         ensure_workspace_key(&row)?;
+        row.active = true;
         let fail = self.fail_appends.load(Ordering::Relaxed);
         self.write_checked(|state| {
             if !state.workspaces.contains_key(&row.workspace_id) {
                 return Err(ApiError::NotFound);
             }
             append_locked(state, audit, fail)?;
-            state
-                .workspace_keys
-                .retain(|_, key| key.workspace_id != row.workspace_id);
+            for key in state.workspace_keys.values_mut() {
+                if key.workspace_id == row.workspace_id && key.active {
+                    key.active = false;
+                }
+            }
             state
                 .workspaces
                 .get_mut(&row.workspace_id)
@@ -1059,7 +1092,7 @@ impl Store for MemoryStore {
         lock(&self.inner)
             .workspace_keys
             .values()
-            .find(|key| key.workspace_id == workspace_id)
+            .find(|key| key.workspace_id == workspace_id && key.active)
             .cloned()
             .ok_or(ApiError::NotFound)
     }
@@ -1328,6 +1361,33 @@ impl Store for MemoryStore {
         Ok(seat.clone())
     }
 
+    async fn release_byos_renewal_lease(
+        &self,
+        workspace_id: Uuid,
+        id: Uuid,
+        fence: u64,
+        now: u64,
+        audit: AuditDraft,
+    ) -> Result<ByosSeatRow, ApiError> {
+        let mut state = lock(&self.inner);
+        let Some(existing) = state
+            .byos_seats
+            .get(&id)
+            .filter(|seat| seat.workspace_id == workspace_id)
+        else {
+            return Err(ApiError::NotFound);
+        };
+        if existing.renewal_fence != fence || existing.renewal_lease_owner.is_none() {
+            return Err(ApiError::Conflict);
+        }
+        append_locked(&mut state, audit, self.fail_appends.load(Ordering::Relaxed))?;
+        let seat = state.byos_seats.get_mut(&id).ok_or(ApiError::NotFound)?;
+        seat.renewal_lease_owner = None;
+        seat.renewal_lease_until = None;
+        seat.updated_at = now;
+        Ok(seat.clone())
+    }
+
     async fn commit_byos_renewal(
         &self,
         workspace_id: Uuid,
@@ -1335,7 +1395,7 @@ impl Store for MemoryStore {
         fence: u64,
         now: u64,
         token_expires_at: Option<u64>,
-        version: VersionRow,
+        mut version: VersionRow,
         audit: AuditDraft,
     ) -> Result<ByosSeatRow, ApiError> {
         ensure_stored(&version)?;
@@ -1347,13 +1407,17 @@ impl Store for MemoryStore {
         else {
             return Err(ApiError::NotFound);
         };
-        if existing.renewal_fence != fence
-            || !existing
-                .renewal_lease_until
-                .is_some_and(|until| until > now)
-        {
+        if existing.renewal_fence != fence || existing.renewal_lease_owner.is_none() {
             return Err(ApiError::Conflict);
         }
+        let max_v = state
+            .versions
+            .values()
+            .filter(|v| v.secret_id == version.secret_id)
+            .map(|v| v.version)
+            .max()
+            .unwrap_or(0);
+        version.version = max_v.checked_add(1).ok_or(ApiError::BadRequest)?;
         append_locked(&mut state, audit, self.fail_appends.load(Ordering::Relaxed))?;
         state.versions.insert(version.id, version);
         let seat = state
@@ -1510,6 +1574,7 @@ mod tests {
             kek_id: Uuid::now_v7(),
             wrap_mode: mode,
             e2e_encapsulation: Some(vec![7]),
+            workspace_key_id: None,
         }
     }
 

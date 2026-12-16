@@ -275,11 +275,11 @@ impl RootKeyProvider for DevFileRootKeys {
         let _guard = self.inner.lock().expect("dev file lock");
         let mut store = read_file(&self.path)?;
         let key_ref = format!("file:{workspace_id}");
-        let key = random_array::<32>()?;
+        let key = Zeroizing::new(random_array::<32>()?);
         store.keys.insert(
             key_ref.clone(),
             FileKey {
-                root_hex: Some(hex_encode(&key)),
+                root_hex: Some(hex_encode(&*key)),
                 state: "active".to_owned(),
                 not_before_unix: None,
             },
@@ -552,7 +552,7 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct FileStore {
     warning: String,
     keys: BTreeMap<String, FileKey>,
@@ -567,12 +567,18 @@ impl Default for FileStore {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct FileKey {
     #[serde(default)]
     root_hex: Option<String>,
     state: String,
     not_before_unix: Option<u64>,
+}
+
+impl Drop for FileKey {
+    fn drop(&mut self) {
+        clear_file_root(self);
+    }
 }
 
 fn clear_file_root(key: &mut FileKey) -> bool {
@@ -583,7 +589,11 @@ fn clear_file_root(key: &mut FileKey) -> bool {
     true
 }
 
-fn file_root(store: &FileStore, key_ref: &str, now: u64) -> Result<[u8; 32], CryptoError> {
+fn file_root(
+    store: &FileStore,
+    key_ref: &str,
+    now: u64,
+) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
     let key = store
         .keys
         .get(key_ref)
@@ -599,9 +609,12 @@ fn file_root(store: &FileStore, key_ref: &str, now: u64) -> Result<[u8; 32], Cry
         _ => return Err(CryptoError::RootKeyUnavailable),
     }
     let root_hex = key.root_hex.as_deref().ok_or(CryptoError::CorruptStore)?;
-    let bytes = hex_decode(root_hex).map_err(|_| CryptoError::CorruptStore)?;
-    let array: [u8; 32] = bytes.try_into().map_err(|_| CryptoError::CorruptStore)?;
-    Ok(array)
+    let bytes = Zeroizing::new(hex_decode(root_hex).map_err(|_| CryptoError::CorruptStore)?);
+    let array: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| CryptoError::CorruptStore)?;
+    Ok(Zeroizing::new(array))
 }
 
 fn read_file(path: &Path) -> Result<FileStore, CryptoError> {
@@ -612,20 +625,30 @@ fn read_file(path: &Path) -> Result<FileStore, CryptoError> {
 fn write_file(path: &Path, store: &FileStore) -> Result<(), CryptoError> {
     let bytes =
         Zeroizing::new(serde_json::to_vec_pretty(store).map_err(|_| CryptoError::CorruptStore)?);
-    let tmp = path.with_extension("tmp");
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("keys.json");
+    let tmp = path.with_file_name(format!(".{stem}.{}.tmp", Uuid::now_v7()));
     {
         let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
         let mut file = options.open(&tmp).map_err(|_| CryptoError::Io)?;
-        file.write_all(&bytes).map_err(|_| CryptoError::Io)?;
-        file.sync_all().map_err(|_| CryptoError::Io)?;
+        if file.write_all(&bytes).is_err() || file.sync_all().is_err() {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(CryptoError::Io);
+        }
     }
-    fs::rename(&tmp, path).map_err(|_| CryptoError::Io)?;
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Err(CryptoError::Io);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

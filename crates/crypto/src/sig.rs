@@ -371,7 +371,7 @@ impl SigSuite for Ed25519SlhDsa128fSuite {
     }
     fn generate_keypair(&self) -> Result<SigKeyPair, CryptoError> {
         let ed_seed = Zeroizing::new(random_array::<32>()?);
-        let mut rng = rand::rng();
+        let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);
         let slh_sk = SlhSigningKey::<Shake128f>::new(&mut rng);
         let slh_bytes = Zeroizing::new(slh_sk.to_bytes().as_slice().to_vec());
         let mut sk = Zeroizing::new(Vec::with_capacity(self.secret_key_len()));
@@ -384,9 +384,11 @@ impl SigSuite for Ed25519SlhDsa128fSuite {
             return Err(CryptoError::KeyLength);
         }
         let domain_msg = hybrid_domain_message(self.id(), message);
-        let ed_seed: [u8; 32] = secret_key[..ED25519_SK_LEN]
-            .try_into()
-            .map_err(|_| CryptoError::KeyLength)?;
+        let ed_seed: Zeroizing<[u8; 32]> = Zeroizing::new(
+            secret_key[..ED25519_SK_LEN]
+                .try_into()
+                .map_err(|_| CryptoError::KeyLength)?,
+        );
         let slh_sk = SlhSigningKey::<Shake128f>::try_from(&secret_key[ED25519_SK_LEN..])
             .map_err(|_| CryptoError::KeyLength)?;
         let ed_sig = EdSigningKey::from_bytes(&ed_seed)

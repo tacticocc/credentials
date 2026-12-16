@@ -15,7 +15,7 @@ use credentials_crypto::{
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use zeroize::Zeroizing as ZeroizingBuf;
+use zeroize::{Zeroize, Zeroizing as ZeroizingBuf};
 
 use crate::anchor::{
     checkpoint_message, AuditAnchor, MemoryAnchor, AUDIT_ANCHOR_MAX_LAG, CHECKPOINT_EVERY_EVENTS,
@@ -25,9 +25,9 @@ use crate::audit::{
     verify_agent_window, verify_chain, verify_window, AuditDraft, AuditRecord, AuditValue,
 };
 use crate::byos::{
-    renewal_recommended, validate_byos_provider, validate_metadata_field,
-    DEFAULT_RATE_LIMIT_COOLDOWN_SECS, MAX_COOLDOWN_SECS, RENEWAL_LEASE_DEFAULT_SECS,
-    RENEWAL_LEASE_MAX_SECS,
+    renewal_recommended, validate_byos_provider, validate_metadata_field, validate_secret_format,
+    AGENT_MAX_COOLDOWN_SECS, DEFAULT_RATE_LIMIT_COOLDOWN_SECS, MAX_COOLDOWN_SECS,
+    RENEWAL_LEASE_DEFAULT_SECS, RENEWAL_LEASE_MAX_SECS, RENEWAL_LEASE_MIN_SECS, SECRET_FORMAT_RAW,
 };
 use crate::dpop::{self, DpopKey};
 use crate::names::valid_secret_name;
@@ -141,6 +141,7 @@ pub struct Gateway {
     anchor_failed: Mutex<HashSet<Uuid>>,
     pub metrics_integrity: AtomicU64,
     unwrap_secrets: bool,
+    require_hybrid_jwt: bool,
     public_origin: Option<String>,
 }
 
@@ -194,6 +195,7 @@ pub struct CreateByosSeat {
     pub plan: String,
     pub account_hint: String,
     pub secret_name: String,
+    pub secret_format: Option<String>,
     pub priority: u32,
     pub enabled: bool,
     pub token_expires_at: Option<u64>,
@@ -207,7 +209,7 @@ pub struct ByosProxyTarget {
     pub content_type: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ByosInjectRequest {
     pub token: String,
     pub dpop: String,
@@ -219,6 +221,22 @@ pub struct ByosInjectRequest {
     pub htm: String,
     pub htu: String,
     pub local_channel: bool,
+}
+
+impl std::fmt::Debug for ByosInjectRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ByosInjectRequest")
+            .field("token", &"<redacted>")
+            .field("dpop", &"<redacted>")
+            .field("provider", &self.provider)
+            .field("fallback_providers", &self.fallback_providers)
+            .field("delivery", &self.delivery)
+            .field("htm", &self.htm)
+            .field("htu", &self.htu)
+            .field("local_channel", &self.local_channel)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -321,6 +339,7 @@ impl Gateway {
             anchor_failed: Mutex::new(HashSet::new()),
             metrics_integrity: AtomicU64::new(0),
             unwrap_secrets: true,
+            require_hybrid_jwt: false,
             public_origin: None,
         })
     }
@@ -362,8 +381,15 @@ impl Gateway {
             anchor_failed: Mutex::new(HashSet::new()),
             metrics_integrity: AtomicU64::new(0),
             unwrap_secrets: false,
+            require_hybrid_jwt: true,
             public_origin: None,
         })
+    }
+
+    /// Enforce hybrid `Ed25519+ML-DSA-65` agent JWTs and reject classical
+    /// `EdDSA` downgrade. Enabled by default in [`Gateway::control_plane`].
+    pub fn set_require_hybrid_jwt(&mut self, require: bool) {
+        self.require_hybrid_jwt = require;
     }
 
     pub fn set_issuer(&mut self, issuer: impl Into<String>) {
@@ -396,6 +422,15 @@ impl Gateway {
             self.signer.kid.as_str(),
             self.signer.grant_pq_public_key(),
             self.signer.root_pq_public_key(),
+        )
+    }
+
+    /// Distinct key IDs for `(legacy Ed25519, hybrid grant/session PQ, hybrid root/checkpoint PQ)`.
+    pub fn signing_kids(&self) -> (&str, &str, &str) {
+        (
+            self.signer.kid.as_str(),
+            self.signer.grant_pq_kid.as_str(),
+            self.signer.root_pq_kid.as_str(),
         )
     }
 
@@ -501,6 +536,7 @@ impl Gateway {
                     workspace_id: workspace.id,
                     name: name.to_owned(),
                     status: "active".to_owned(),
+                    secret_format: SECRET_FORMAT_RAW.to_owned(),
                     policy,
                 },
                 VersionRow {
@@ -512,6 +548,7 @@ impl Gateway {
                     kek_id: kek_row.id,
                     wrap_mode: WrapMode::Gateway,
                     e2e_encapsulation: None,
+                    workspace_key_id: None,
                 },
                 self.audit(
                     workspace.id,
@@ -566,7 +603,8 @@ impl Gateway {
             DEFAULT_MAX_SECRET_BYTES,
         )
         .map_err(map_crypto)?;
-        self.store
+        let version_n = self
+            .store
             .insert_version(
                 VersionRow {
                     id: version_id,
@@ -577,6 +615,7 @@ impl Gateway {
                     kek_id: kek_row.id,
                     wrap_mode: WrapMode::Gateway,
                     e2e_encapsulation: None,
+                    workspace_key_id: None,
                 },
                 self.audit(
                     workspace.id,
@@ -637,6 +676,7 @@ impl Gateway {
             kek_id: kek_row.id,
             wrap_mode: WrapMode::E2e,
             e2e_encapsulation: Some(submitted.encapsulation),
+            workspace_key_id: Some(registered.id),
         };
         let audit = self.audit(
             workspace.id,
@@ -661,6 +701,7 @@ impl Gateway {
                             workspace_id: workspace.id,
                             name: name.to_owned(),
                             status: "active".to_owned(),
+                            secret_format: SECRET_FORMAT_RAW.to_owned(),
                             policy,
                         },
                         version,
@@ -684,12 +725,9 @@ impl Gateway {
         if secret.policy != policy {
             return Err(ApiError::InvalidPolicy);
         }
-        let latest = self.store.latest_version(secret.id).await?;
-        let version_n = latest.version.checked_add(1).ok_or(ApiError::BadRequest)?;
         let mut version = version;
         version.secret_id = secret.id;
-        version.version = version_n;
-        self.store.insert_version(version, audit).await?;
+        let version_n = self.store.insert_version(version, audit).await?;
         Ok(CreatedVersion {
             secret_id: secret.id,
             version_id: submitted.version_id,
@@ -735,6 +773,7 @@ impl Gateway {
                 workspace_id: workspace.id,
                 encapsulation_key: encapsulation_key.to_vec(),
                 kem_suite: suite_id.as_str().to_owned(),
+                active: true,
             })
             .await?;
         Ok(id)
@@ -776,6 +815,7 @@ impl Gateway {
                     workspace_id: workspace.id,
                     encapsulation_key: encapsulation_key.to_vec(),
                     kem_suite: suite_id.as_str().to_owned(),
+                    active: true,
                 },
                 audit,
             )
@@ -899,7 +939,12 @@ impl Gateway {
             scopes,
             jkt,
         };
-        let token = self.signer.sign(&self.issuer, &self.audience, &claims)?;
+        let token = if self.require_hybrid_jwt {
+            self.signer
+                .sign_hybrid(&self.issuer, &self.audience, &claims)?
+        } else {
+            self.signer.sign(&self.issuer, &self.audience, &claims)?
+        };
         self.store
             .append_audit(self.audit(
                 workspace.id,
@@ -950,9 +995,13 @@ impl Gateway {
         htu: &str,
     ) -> Result<(WorkspaceRow, AgentClaims), ApiError> {
         let now = self.clock.unix_secs();
-        let claims = self
-            .signer
-            .verify(token, &self.issuer, &self.audience, now)?;
+        let claims = self.signer.verify_with_policy(
+            token,
+            &self.issuer,
+            &self.audience,
+            now,
+            self.require_hybrid_jwt,
+        )?;
         let workspace = self.store.workspace(claims.workspace_id).await?;
         if workspace.status != "active" {
             self.audit_or_fail(
@@ -1003,7 +1052,7 @@ impl Gateway {
         }
         match self
             .store
-            .claim_dpop_jti(&proof.jti, workspace.id, now + 900)
+            .claim_dpop_jti(&proof.jti, workspace.id, now.saturating_add(150))
             .await
         {
             Ok(()) => {}
@@ -1041,6 +1090,10 @@ impl Gateway {
         if secret.status != "active" {
             return Err(ApiError::BadRequest);
         }
+        let secret_format = match req.secret_format.as_deref() {
+            Some(raw) => validate_secret_format(raw)?,
+            None => secret.secret_format,
+        };
         let now = self.clock.unix_secs();
         let row = ByosSeatRow {
             id: Uuid::now_v7(),
@@ -1050,6 +1103,7 @@ impl Gateway {
             plan,
             account_hint,
             secret_name: req.secret_name.clone(),
+            secret_format,
             priority: req.priority,
             enabled: req.enabled,
             cooldown_until: None,
@@ -1171,7 +1225,7 @@ impl Gateway {
         cooldown_secs: u64,
         reason: Option<String>,
     ) -> Result<ByosSeatRow, ApiError> {
-        if cooldown_secs == 0 || cooldown_secs > MAX_COOLDOWN_SECS {
+        if cooldown_secs == 0 || cooldown_secs > AGENT_MAX_COOLDOWN_SECS {
             return Err(ApiError::BadRequest);
         }
         let (workspace, claims) = self
@@ -1235,7 +1289,7 @@ impl Gateway {
         self.ensure_active(&workspace)?;
         let owner = validate_metadata_field(owner, 128)?;
         let ttl = lease_secs.unwrap_or(RENEWAL_LEASE_DEFAULT_SECS);
-        if ttl == 0 || ttl > RENEWAL_LEASE_MAX_SECS {
+        if !(RENEWAL_LEASE_MIN_SECS..=RENEWAL_LEASE_MAX_SECS).contains(&ttl) {
             return Err(ApiError::BadRequest);
         }
         let now = self.clock.unix_secs();
@@ -1252,6 +1306,45 @@ impl Gateway {
         self.store
             .acquire_byos_renewal_lease(workspace.id, seat_id, &owner, now, lease_until, audit)
             .await
+    }
+
+    /// Release an active BYOS renewal lease explicitly (for example after a
+    /// failed upstream token refresh) so another worker can retry immediately.
+    pub async fn release_byos_renewal_lease(
+        &self,
+        credential: &str,
+        seat_id: Uuid,
+        fence: u64,
+    ) -> Result<ByosSeatRow, ApiError> {
+        let workspace = self.authenticate_workspace(credential).await?;
+        self.ensure_active(&workspace)?;
+        let now = self.clock.unix_secs();
+        let audit = self.audit(
+            workspace.id,
+            None,
+            "byos.seat.renewal_released",
+            vec![("seat_id".into(), AuditValue::Uuid(seat_id))],
+        );
+        self.store
+            .release_byos_renewal_lease(workspace.id, seat_id, fence, now, audit)
+            .await
+    }
+
+    /// Fetch the latest E2E ciphertext version backing a BYOS seat (metadata +
+    /// ciphertext only; never plaintext) so an injector can renew it locally.
+    pub async fn latest_byos_e2e_version(
+        &self,
+        credential: &str,
+        seat_id: Uuid,
+    ) -> Result<Option<VersionRow>, ApiError> {
+        let workspace = self.authenticate_workspace(credential).await?;
+        let seat = self.store.byos_seat(workspace.id, seat_id).await?;
+        let secret = self
+            .store
+            .secret_by_name(workspace.id, &seat.secret_name)
+            .await?;
+        let version = self.store.latest_version(secret.id).await?;
+        Ok((version.wrap_mode == WrapMode::E2e).then_some(version))
     }
 
     /// Commit a rotated CRD2 E2E secret version under the active single-writer
@@ -1282,14 +1375,12 @@ impl Gateway {
         if secret.id != submitted.secret_id {
             return Err(ApiError::BadRequest);
         }
-        let latest = self.store.latest_version(secret.id).await?;
-        let next_version = latest.version.checked_add(1).ok_or(ApiError::BadRequest)?;
         let kek_row = self.store.active_kek(workspace.id).await?;
         let version = VersionRow {
             id: submitted.version_id,
             secret_id: secret.id,
             workspace_id: workspace.id,
-            version: next_version,
+            version: 0,
             sealed: credentials_crypto::SealedSecret {
                 payload_alg: PAYLOAD_ALG.to_owned(),
                 payload_nonce: submitted.payload_nonce,
@@ -1302,6 +1393,7 @@ impl Gateway {
             kek_id: kek_row.id,
             wrap_mode: WrapMode::E2e,
             e2e_encapsulation: Some(submitted.encapsulation),
+            workspace_key_id: Some(registered.id),
         };
         let now = self.clock.unix_secs();
         let audit = self.audit(
@@ -1358,7 +1450,10 @@ impl Gateway {
         let mut skipped: u32 = 0;
         for provider in &provider_order {
             for seat in all_seats.iter().filter(|s| &s.provider == provider) {
-                if !seat.enabled || seat.cooldown_until.is_some_and(|until| until > now) {
+                if !seat.enabled
+                    || seat.cooldown_until.is_some_and(|until| until > now)
+                    || seat.token_expires_at.is_some_and(|exp| exp <= now)
+                {
                     skipped = skipped.saturating_add(1);
                     continue;
                 }
@@ -1454,6 +1549,7 @@ impl Gateway {
                         &synthetic,
                         host.as_deref(),
                         &delivery_target,
+                        &seat.secret_format,
                     )
                     .await?;
                 return Ok(ByosInjectResponse {
@@ -1495,10 +1591,11 @@ impl Gateway {
 
             let inbound = match (request.delivery, &delivery_target) {
                 (Delivery::Proxy, DeliveryTarget::Header { name, format }) => {
-                    let header_value =
-                        format_header(format, plaintext.as_slice()).ok_or(ApiError::Forbidden)?;
-                    let check_value = ZeroizingBuf::new(header_value.clone());
-                    let inbound = self
+                    let header_value = ZeroizingBuf::new(
+                        format_header(format, plaintext.as_slice()).ok_or(ApiError::Forbidden)?,
+                    );
+                    let check_value = header_value.clone();
+                    let mut inbound = self
                         .upstream
                         .forward(Outbound {
                             method: target_req.method.clone(),
@@ -1512,6 +1609,7 @@ impl Gateway {
                     if reflects(&inbound.body, plaintext.as_slice())
                         || reflects(&inbound.body, check_value.as_bytes())
                     {
+                        inbound.body.zeroize();
                         let _ = self
                             .store
                             .append_audit(self.audit(
@@ -1546,7 +1644,7 @@ impl Gateway {
                 _ => return Err(ApiError::Forbidden),
             };
 
-            if matches!(request.delivery, Delivery::Proxy) && inbound.status == 429 {
+            if matches!(request.delivery, Delivery::Proxy) && matches!(inbound.status, 401 | 429) {
                 let cd_audit = self.audit(
                     workspace.id,
                     Some(claims.agent_id),
@@ -1735,6 +1833,7 @@ impl Gateway {
                     &request,
                     host.as_deref(),
                     &target,
+                    &secret.secret_format,
                 )
                 .await;
         }
@@ -1791,10 +1890,11 @@ impl Gateway {
 
         let response = match (request.delivery, &target) {
             (Delivery::Proxy, DeliveryTarget::Header { name, format }) => {
-                let header_value =
-                    format_header(format, plaintext.as_slice()).ok_or(ApiError::Forbidden)?;
-                let check_value = ZeroizingBuf::new(header_value.clone());
-                let forwarded = self
+                let header_value = ZeroizingBuf::new(
+                    format_header(format, plaintext.as_slice()).ok_or(ApiError::Forbidden)?,
+                );
+                let check_value = header_value.clone();
+                let mut forwarded = self
                     .upstream
                     .forward(Outbound {
                         method: request.method,
@@ -1805,10 +1905,11 @@ impl Gateway {
                         content_type: request.content_type,
                     })
                     .await;
-                if let Ok(inbound) = &forwarded {
+                if let Ok(inbound) = &mut forwarded {
                     if reflects(&inbound.body, plaintext.as_slice())
                         || reflects(&inbound.body, check_value.as_bytes())
                     {
+                        inbound.body.zeroize();
                         let _ = self
                             .store
                             .append_audit(self.audit(
@@ -1887,8 +1988,12 @@ impl Gateway {
         request: &InjectRequest,
         host: Option<&str>,
         target: &DeliveryTarget,
+        secret_format: &str,
     ) -> Result<InjectResponse, ApiError> {
-        let key = self.store.workspace_key(workspace_id).await?;
+        let workspace_key_id = match version.workspace_key_id {
+            Some(id) => id,
+            None => self.store.workspace_key(workspace_id).await?.id,
+        };
         let encapsulation = version
             .e2e_encapsulation
             .as_deref()
@@ -1902,7 +2007,8 @@ impl Gateway {
             agent_id: Some(agent_id),
             secret,
             version,
-            workspace_key_id: key.id,
+            workspace_key_id,
+            secret_format,
             request,
             host,
             target,
@@ -1931,15 +2037,17 @@ impl Gateway {
             "grant": crate::b64::b64std_encode(&grant),
             "grant_signature": crate::b64::b64std_encode(&grant_signature),
             "grant_pq_alg": SigSuiteId::Ed25519MlDsa65.as_str(),
+            "grant_pq_kid": self.signer.grant_pq_kid,
             "grant_pq_signature": crate::b64::b64std_encode(&grant_pq_signature),
             "grant_kid": self.signer.kid,
             "wrap_mode": "e2e",
+            "secret_format": secret_format,
             "dek_wrap_alg": version.sealed.dek_wrap_alg,
             "kem_suite": kem_suite_name,
             "workspace_id": workspace_id,
             "secret_id": version.secret_id,
             "version_id": version.id,
-            "workspace_key_id": key.id,
+            "workspace_key_id": workspace_key_id,
             "payload_nonce": crate::b64::b64std_encode(&version.sealed.payload_nonce),
             "payload_ciphertext": crate::b64::b64std_encode(&version.sealed.payload_ciphertext),
             "dek_wrap_nonce": crate::b64::b64std_encode(&version.sealed.dek_wrap_nonce),
@@ -2370,6 +2478,9 @@ impl Gateway {
         let new_key = self.unwrap_kek(workspace, &to)?;
         let mut count = 0u64;
         for version in self.store.versions_for_kek(from_id).await? {
+            if version.wrap_mode == WrapMode::E2e {
+                continue;
+            }
             if version.wrap_mode != WrapMode::Gateway || version.e2e_encapsulation.is_some() {
                 return Err(ApiError::DecryptFailed);
             }
@@ -2488,8 +2599,13 @@ impl Gateway {
             return Ok(None);
         };
         let message = checkpoint_message(workspace_id, tip.seq, &tip.tip_hash);
-        let signed = self.signer.verify_message(&message, &tip.signature);
-        if signed && tip.seq > 0 {
+        let classical_ok = self.signer.verify_message(&message, &tip.signature);
+        let pq_ok = tip.pq_alg.as_deref() == Some(SigSuiteId::Ed25519SlhDsaShake128f.as_str())
+            && tip
+                .pq_signature
+                .as_deref()
+                .is_some_and(|pq_sig| self.signer.verify_checkpoint_pq(&message, pq_sig));
+        if classical_ok && pq_ok && tip.seq > 0 {
             return Ok(Some(tip));
         }
         self.record_anchor_mismatch(workspace_id, tip.seq).await;
@@ -2615,9 +2731,17 @@ impl Gateway {
         let message = checkpoint_message(workspace_id, seq, &tip_hash);
         let signature = self.signer.sign_message(&message);
         let pq_signature = self.signer.sign_checkpoint_pq(&message)?;
+        let pq_alg = SigSuiteId::Ed25519SlhDsaShake128f.as_str();
         match self
             .anchor
-            .put(workspace_id, seq, &tip_hash, &signature)
+            .put(
+                workspace_id,
+                seq,
+                &tip_hash,
+                &signature,
+                Some(pq_alg),
+                Some(&pq_signature),
+            )
             .await
         {
             Ok(()) => {
@@ -2758,14 +2882,28 @@ impl Gateway {
     pub async fn resume_rewrap_jobs(&self) -> Result<u64, ApiError> {
         let mut total = 0u64;
         for job in self.store.pending_rewrap_jobs().await? {
-            let workspace = self.store.workspace(job.workspace_id).await?;
-            let wrapped = self
+            let workspace = match self.store.workspace(job.workspace_id).await {
+                Ok(ws) => ws,
+                Err(err) => {
+                    tracing::warn!(job_id = %job.id, workspace_id = %job.workspace_id, error = %err, "skipping pending rewrap job");
+                    continue;
+                }
+            };
+            match self
                 .rewrap_between(&workspace, job.from_kek_id, job.to_kek_id)
-                .await?;
-            self.store
-                .finish_rewrap_job(job.id, "done", wrapped)
-                .await?;
-            total += wrapped;
+                .await
+            {
+                Ok(wrapped) => {
+                    if let Err(err) = self.store.finish_rewrap_job(job.id, "done", wrapped).await {
+                        tracing::warn!(job_id = %job.id, error = %err, "failed to mark rewrap job done");
+                        continue;
+                    }
+                    total += wrapped;
+                }
+                Err(err) => {
+                    tracing::warn!(job_id = %job.id, workspace_id = %job.workspace_id, error = %err, "rewrap job failed; continuing with remaining jobs");
+                }
+            }
         }
         Ok(total)
     }
@@ -2853,6 +2991,7 @@ struct GrantInput<'a> {
     secret: &'a SecretRow,
     version: &'a VersionRow,
     workspace_key_id: Uuid,
+    secret_format: &'a str,
     request: &'a InjectRequest,
     host: Option<&'a str>,
     target: &'a DeliveryTarget,
@@ -2916,6 +3055,7 @@ fn build_grant(input: &GrantInput<'_>) -> Result<Vec<u8>, ApiError> {
         "dek_wrap_alg".into(),
         Value::from(input.version.sealed.dek_wrap_alg.as_str()),
     );
+    grant.insert("secret_format".into(), Value::from(input.secret_format));
     match (input.request.delivery, input.target) {
         (Delivery::Proxy, DeliveryTarget::Header { name, format }) => {
             let host = input.host.ok_or(ApiError::Forbidden)?;

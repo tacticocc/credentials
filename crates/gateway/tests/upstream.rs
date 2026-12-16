@@ -145,7 +145,7 @@ fn outbound(url: &str, name: &str, value: &str) -> Outbound {
         url: url.into(),
         body: Vec::new(),
         header_name: name.into(),
-        header_value: value.into(),
+        header_value: zeroize::Zeroizing::new(value.into()),
         content_type: None,
     }
 }

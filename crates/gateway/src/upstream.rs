@@ -1,7 +1,9 @@
 use async_trait::async_trait;
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 use crate::policy::method_allowed;
 use crate::ApiError;
@@ -22,9 +24,23 @@ pub struct Outbound {
     pub url: String,
     pub body: Vec<u8>,
     pub header_name: String,
-    pub header_value: String,
+    pub header_value: Zeroizing<String>,
     /// Agent-supplied `Content-Type`. It is sent only if it is short and has no control characters.
     pub content_type: Option<String>,
+}
+
+impl fmt::Debug for Outbound {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Outbound")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("header_name", &self.header_name)
+            .field("header_value", &"<redacted>")
+            .field("content_type", &self.content_type)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 pub struct Inbound {
@@ -68,7 +84,7 @@ impl Default for RecordingUpstream {
 impl Upstream for RecordingUpstream {
     async fn forward(&self, request: Outbound) -> Result<Inbound, ApiError> {
         *self.last_header.lock().expect("upstream lock") =
-            Some((request.header_name, request.header_value));
+            Some((request.header_name, request.header_value.to_string()));
         Ok(Inbound {
             status: 200,
             body: b"upstream-ok".to_vec(),
@@ -229,8 +245,9 @@ impl Upstream for HttpUpstream {
             .map_err(|_| ApiError::UpstreamFailed)?;
         let name = reqwest::header::HeaderName::from_bytes(request.header_name.as_bytes())
             .map_err(|_| ApiError::UpstreamFailed)?;
-        let value = reqwest::header::HeaderValue::from_str(&request.header_value)
+        let mut value = reqwest::header::HeaderValue::from_str(&request.header_value)
             .map_err(|_| ApiError::UpstreamFailed)?;
+        value.set_sensitive(true);
         let mut outgoing = self.client.request(method, url);
         if let Some(content_type) = request.content_type.as_deref() {
             if !content_type_ok(content_type) {

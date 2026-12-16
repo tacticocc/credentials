@@ -623,6 +623,7 @@ async fn byos_seat_crd3_lattice_hedged_oauth_renewal_round_trip() {
                 plan: "claude_max_20x".into(),
                 account_hint: "hedged@tactico.dev".into(),
                 secret_name: "byos/anthropic/hedged-primary".into(),
+                secret_format: Some("oauth_bundle_v1".into()),
                 priority: 0,
                 enabled: true,
                 token_expires_at: Some(now + 120),

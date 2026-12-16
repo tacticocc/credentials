@@ -58,7 +58,7 @@ impl Upstream for SequenceUpstream {
         self.seen_headers
             .lock()
             .unwrap()
-            .push(request.header_value.clone());
+            .push(request.header_value.to_string());
         let mut queue = self.statuses.lock().unwrap();
         let status = if queue.is_empty() {
             200
@@ -111,6 +111,7 @@ async fn antigravity_and_local_providers_are_strictly_rejected() {
                     plan: "personal".into(),
                     account_hint: "user@gmail.com".into(),
                     secret_name: "byos/anthropic/primary".into(),
+                    secret_format: None,
                     priority: 0,
                     enabled: true,
                     token_expires_at: None,
@@ -172,6 +173,7 @@ async fn stacked_seat_failover_and_429_cooldown_work_across_providers() {
                 plan: "claude_max".into(),
                 account_hint: "primary@tactico.dev".into(),
                 secret_name: "byos/anthropic/primary".into(),
+                secret_format: None,
                 priority: 0,
                 enabled: true,
                 token_expires_at: Some(NOW + 3600),
@@ -188,6 +190,7 @@ async fn stacked_seat_failover_and_429_cooldown_work_across_providers() {
                 plan: "claude_max".into(),
                 account_hint: "overflow@tactico.dev".into(),
                 secret_name: "byos/anthropic/overflow".into(),
+                secret_format: None,
                 priority: 1,
                 enabled: true,
                 token_expires_at: Some(NOW + 3600),
@@ -204,6 +207,7 @@ async fn stacked_seat_failover_and_429_cooldown_work_across_providers() {
                 plan: "chatgpt_pro".into(),
                 account_hint: "codex@tactico.dev".into(),
                 secret_name: "byos/openai/codex".into(),
+                secret_format: None,
                 priority: 0,
                 enabled: true,
                 token_expires_at: Some(NOW + 3600),
